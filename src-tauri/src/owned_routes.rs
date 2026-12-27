@@ -97,13 +97,30 @@ fn cleanup_routes(
     journal: &mut RouteJournal,
 ) -> Result<(), String> {
     for index in (0..journal.entries.len()).rev() {
-        let entry = &journal.entries[index];
+        let entry = journal.entries[index].clone();
         match backend.read(&entry.route)? {
             None => {},
             Some(current) if same_owned_route(&entry.route, &current) && entry.applied => {
-                backend.delete(&entry.route)?;
-                if backend.read(&entry.route)?.is_some() {
-                    return Err("ROUTE_CLEANUP_UNCONFIRMED: маршрут остался после удаления.".into());
+                // Consume permission durably before Delete. A crash or failed
+                // readback must not allow deleting a newly created identical row.
+                journal.entries[index].applied = false;
+                if let Err(error) = backend.save(journal) {
+                    journal.entries[index].applied = true;
+                    return Err(error);
+                }
+                match backend.read(&entry.route)? {
+                    None => (),
+                    Some(row) if same_owned_route(&entry.route, &row) => {
+                        if let Err(error) = backend.delete(&entry.route) {
+                            journal.entries[index].applied = true;
+                            backend.save(journal)?;
+                            return Err(error);
+                        }
+                    }
+                    Some(_) => return Err("ROUTE_OWNER_CHANGED: route changed before delete".into()),
+                }
+                if !matches!(backend.read(&entry.route), Ok(None)) {
+                    return Err("ROUTE_CLEANUP_UNCONFIRMED: отсутствие маршрута не подтверждено.".into());
                 }
             },
             Some(_) => return Err("ROUTE_OWNER_CHANGED: маршрут изменён или подготовлен без доказанного владения; сохранён для проверки.".into()),
@@ -383,7 +400,8 @@ mod windows {
             self.guid != [0; 16]
                 && self.luid != 0
                 && self.kind == IF_TYPE_PROP_VIRTUAL
-                && self.description.to_ascii_lowercase().contains("wintun")
+                && (self.description.eq_ignore_ascii_case("Xray Tunnel")
+                    || self.description.to_ascii_lowercase().contains("wintun"))
         }
     }
 
@@ -852,6 +870,7 @@ mod windows {
             ));
         };
         if current.media != MediaConnectStateDisconnected
+            || current.oper_status == IfOperStatusUp
             || current.index == 0
             || !current.identity.is_wintun()
         {
@@ -988,7 +1007,10 @@ mod windows {
     }
 
     pub(super) fn preflight_adapter(app: &AppHandle) -> Result<(), String> {
-        observe_reusable_adapter(app).map(|_| ())
+        if let Some(current) = observe_reusable_adapter(app)? {
+            verify_idle_configuration(&current, false)?;
+        }
+        Ok(())
     }
 
     pub(super) fn prepare_adapter(app: &AppHandle) -> Result<Option<AdapterIdentity>, String> {
@@ -1022,6 +1044,7 @@ mod windows {
     ) -> Result<(), String> {
         if (current.index, current.identity.luid) != link
             || current.media != MediaConnectStateConnected
+            || current.oper_status != IfOperStatusUp
             || !current.identity.is_wintun()
             || expected.is_some_and(|expected| *expected != current.identity)
         {
@@ -1104,6 +1127,59 @@ mod windows {
                 created_at: 200,
             },
         )
+    }
+
+    #[test]
+    fn tun026_xray_description_is_only_one_part_of_identity() {
+        let (mut current, mut receipt) = adapter_fixture();
+        current.identity.description = "Xray Tunnel".into();
+        receipt.identity.description = "Xray Tunnel".into();
+        let guid = current.identity.guid;
+        let AdapterSnapshot::Matched(mut current) =
+            reconcile_wintun_name(Some(current), WintunName::Unique(guid), true).unwrap()
+        else {
+            panic!("expected matching Wintun device");
+        };
+        assert!(admit_idle_adapter(&current, None, |_, _| OwnerObservation::Exited).is_err());
+        assert!(
+            admit_idle_adapter(&current, Some(&receipt), |_, _| OwnerObservation::Running).is_err()
+        );
+        admit_idle_adapter(&current, Some(&receipt), |_, _| OwnerObservation::Exited).unwrap();
+        current.media = MediaConnectStateConnected;
+        current.oper_status = IfOperStatusUp;
+        let link = (current.index, current.identity.luid);
+        verify_started_adapter(&current, Some(&receipt.identity), link).unwrap();
+        current.identity.guid[0] ^= 1;
+        assert!(verify_started_adapter(&current, Some(&receipt.identity), link).is_err());
+        assert!(reconcile_wintun_name(Some(current), WintunName::Unique(guid), true).is_err());
+    }
+
+    #[test]
+    fn tun026_reuse_rejects_operationally_up_even_with_disconnected_media() {
+        let (mut current, receipt) = adapter_fixture();
+        current.oper_status = IfOperStatusUp;
+        let result = admit_idle_adapter(&current, Some(&receipt), |_, _| OwnerObservation::Exited);
+        assert!(
+            result.is_err(),
+            "media=Disconnected but oper=Up was admitted"
+        );
+        current.oper_status = IfOperStatusDown;
+        admit_idle_adapter(&current, Some(&receipt), |_, _| OwnerObservation::Exited).unwrap();
+    }
+
+    #[test]
+    fn tun026_start_rechecks_oper_status_after_ready_snapshot() {
+        let (mut current, receipt) = adapter_fixture();
+        current.media = MediaConnectStateConnected;
+        current.oper_status = IfOperStatusUp;
+        let link = (current.index, current.identity.luid);
+        verify_started_adapter(&current, Some(&receipt.identity), link).unwrap();
+        current.oper_status = IfOperStatusDown;
+        let result = verify_started_adapter(&current, Some(&receipt.identity), link);
+        assert!(
+            result.is_err(),
+            "media=Connected but oper=Down was accepted after ready()"
+        );
     }
 
     #[test]
@@ -1235,6 +1311,7 @@ mod windows {
             || {
                 let (mut current, _) = adapter_fixture();
                 current.media = MediaConnectStateConnected;
+                current.oper_status = IfOperStatusUp;
                 reconcile_wintun_name(Some(current), samples.next().unwrap(), true)
             },
             || true,
@@ -1300,6 +1377,7 @@ mod windows {
         let link = (current.index, current.identity.luid);
         assert!(verify_started_adapter(&current, Some(&receipt.identity), link).is_err());
         current.media = MediaConnectStateConnected;
+        current.oper_status = IfOperStatusUp;
         verify_started_adapter(&current, None, link).unwrap();
         verify_started_adapter(&current, Some(&receipt.identity), link).unwrap();
         assert!(verify_started_adapter(&current, Some(&receipt.identity), (0, link.1)).is_err());
@@ -1565,6 +1643,25 @@ mod windows {
         value.Protocol = route.protocol;
         Ok(value)
     }
+    // Both results consume the old row's delete permission. The caller must
+    // still confirm absence before it can retire the journal entry.
+    fn route_delete_result(status: u32) -> Result<(), String> {
+        if status == 0 || status == ERROR_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!("Route delete: Win32 {status}."))
+        }
+    }
+
+    #[test]
+    fn tun026_delete_not_found_requires_readback_without_rearming_ownership() {
+        assert!(route_delete_result(0).is_ok());
+        assert!(route_delete_result(ERROR_NOT_FOUND).is_ok());
+        for status in [ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER] {
+            assert!(route_delete_result(status).is_err());
+        }
+    }
+
     pub(super) struct WindowsRoutes {
         pub(super) path: PathBuf,
     }
@@ -1595,11 +1692,7 @@ mod windows {
         }
         fn delete(&mut self, route: &OwnedRoute) -> Result<(), String> {
             let status = unsafe { DeleteIpForwardEntry2(&row(route)?) };
-            if status == 0 {
-                Ok(())
-            } else {
-                Err(format!("Route delete: Win32 {status}."))
-            }
+            route_delete_result(status)
         }
         fn save(&mut self, journal: &RouteJournal) -> Result<(), String> {
             let text = serde_json::to_string(journal)
@@ -2280,7 +2373,8 @@ mod tests {
             foreign.interface_luid += 1;
             backend.state.routes.push(foreign.clone());
             backend.state.fail_create = Some(2);
-            backend.state.fail_save_from = fail_rollback_save.then_some(5);
+            // Permission is consumed on write 5, journal trim is write 6.
+            backend.state.fail_save_from = fail_rollback_save.then_some(6);
             let mut j = journal();
             let error = install_routes_with_rollback(
                 &mut backend,
@@ -2438,11 +2532,39 @@ mod tests {
             .unwrap_err()
             .starts_with("ROUTE_CLEANUP_UNCONFIRMED"));
         assert_eq!(j.entries.len(), 1);
+        assert!(!j.entries[0].applied);
         f.delete_ack_without_removal = false;
+        assert!(cleanup_routes(&mut f, &mut j)
+            .unwrap_err()
+            .starts_with("ROUTE_OWNER_CHANGED"));
+        assert_eq!(f.deletes, 1);
+        assert_eq!(f.routes.len(), 1);
+        f.routes.clear(); // only external removal now permits journal retirement
         cleanup_routes(&mut f, &mut j).unwrap();
         assert!(f.routes.is_empty());
         assert!(f.journal.is_none());
     }
+    #[test]
+    fn tun026_delete_readback_failure_cannot_delete_a_foreign_recreation() {
+        let mut f = Fake::default();
+        let mut j = journal();
+        let own = route("0.0.0.0");
+        install_routes(&mut f, &mut j, std::slice::from_ref(&own)).unwrap();
+        f.fail_read_on = Some(f.reads + 3);
+        assert!(cleanup_routes(&mut f, &mut j).is_err());
+        assert_eq!(f.deletes, 1);
+        assert!(f.routes.is_empty());
+        f.routes.push(own.clone());
+        let mut disk = f.journal.clone().unwrap();
+        let result = cleanup_routes(&mut f, &mut disk);
+        assert_eq!(
+            f.deletes, 1,
+            "cleanup retried Delete on a recreated foreign tuple"
+        );
+        assert_eq!(f.routes, vec![own]);
+        assert!(result.unwrap_err().starts_with("ROUTE_OWNER_CHANGED"));
+    }
+
     #[test]
     fn failed_persistence_with_confirmed_delete_can_discard_live_ownership() {
         let mut f = Fake {
