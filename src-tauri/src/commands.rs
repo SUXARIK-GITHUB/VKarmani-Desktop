@@ -1716,10 +1716,18 @@ pub(crate) async fn proxy_status() -> Result<ProxyStatus, String> {
 pub(crate) async fn set_system_proxy(
     enabled: bool,
     expected_config_path: Option<String>,
+    expected_runtime_id: Option<String>,
+    refresh: Option<bool>,
     app: AppHandle,
 ) -> Result<ProxyStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        set_system_proxy_blocking(enabled, expected_config_path, app)
+        set_system_proxy_blocking(
+            enabled,
+            expected_config_path,
+            expected_runtime_id,
+            refresh.unwrap_or(false),
+            app,
+        )
     })
     .await
     .map_err(|error| format!("Изменение Windows proxy было прервано: {error}"))?
@@ -1728,20 +1736,31 @@ pub(crate) async fn set_system_proxy(
 pub(crate) fn set_system_proxy_blocking(
     enabled: bool,
     expected_config_path: Option<String>,
+    expected_runtime_id: Option<String>,
+    refresh: bool,
     app: AppHandle,
 ) -> Result<ProxyStatus, String> {
     let state = app.state::<AppState>();
     let mut _operation_guard =
         acquire_operation_lock(&state, Duration::from_secs(6), "runtime-operation")?;
-    if let Some(expected) = expected_config_path.as_deref() {
+    if refresh && !enabled {
+        return Err("PROXY_RUNTIME_MODE_MISMATCH".into());
+    }
+    if refresh || expected_config_path.is_some() || expected_runtime_id.is_some() {
         let runtime = state
             .runtime
             .lock()
             .map_err(|_| "Runtime state повреждён")?;
         require_runtime_config_identity(
             runtime.as_ref().map(|runtime| runtime.config_path.as_str()),
-            expected,
+            expected_config_path.as_deref().unwrap_or_default(),
         )?;
+        if refresh || expected_runtime_id.is_some() {
+            require_runtime_config_identity(
+                runtime.as_ref().map(traffic_runtime_id).as_deref(),
+                expected_runtime_id.as_deref().unwrap_or_default(),
+            )?;
+        }
     }
 
     if enabled {
@@ -1764,15 +1783,23 @@ pub(crate) fn set_system_proxy_blocking(
     }
 
     let status = if enabled {
-        enable_owned_windows_proxy(&app, || {
+        let confirm_runtime = || {
             _operation_guard.check()?;
             connectivity_probe_runtime_identity(
                 &state,
-                None,
+                expected_runtime_id.as_deref(),
                 &[HTTP_PORT, SOCKS_PORT, XRAY_API_PORT],
             )
             .map(|_| ())
-        })?
+        };
+        if refresh {
+            let status = refresh_owned_windows_proxy(&app)?;
+            confirm_runtime()?;
+            _operation_guard.check()?;
+            status
+        } else {
+            enable_owned_windows_proxy(&app, confirm_runtime)?
+        }
     } else {
         match restore_saved_proxy_state(&app, &state, "manual_proxy_toggle")? {
             Some(restored) => restored,

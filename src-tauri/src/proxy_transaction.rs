@@ -41,7 +41,7 @@ impl ProxySettings {
         }
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ProxyJournal {
     version: u8,
     #[serde(default)]
@@ -281,12 +281,21 @@ fn write_wininet_settings(settings: &ProxySettings) -> Result<(), String> {
     {
         return Err("WinINet отклонил изменение proxy/PAC/autodetect.".into());
     }
+    notify_wininet()
+}
+#[cfg(target_os = "windows")]
+fn notify_wininet() -> Result<(), String> {
+    use windows_sys::Win32::Networking::WinInet::*;
     for option in [INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_OPTION_REFRESH] {
         if unsafe { InternetSetOptionW(null(), option, null(), 0) } == 0 {
             return Err("WinINet refresh не подтверждён.".into());
         }
     }
     Ok(())
+}
+#[cfg(not(target_os = "windows"))]
+fn notify_wininet() -> Result<(), String> {
+    Err("Windows WinINet недоступен".into())
 }
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn read_wininet_settings() -> Result<ProxySettings, String> {
@@ -365,6 +374,31 @@ impl ProxyBackend for NativeProxyBackend<'_> {
         Ok(())
     }
 }
+// Refresh never writes proxy settings, clears the journal or restores DIRECT.
+fn refresh_checked(
+    mut journal: impl FnMut() -> Result<Option<ProxyJournal>, String>,
+    mut settings: impl FnMut() -> Result<ProxySettings, String>,
+    notify: impl FnOnce() -> Result<(), String>,
+) -> Result<ProxyStatus, String> {
+    let owned = journal()?.ok_or("PROXY_UNKNOWN_OWNER")?;
+    if owned.owner_pid != std::process::id()
+        || !owned.applied
+        || owned.target != ProxySettings::owned_target()
+        || settings()? != owned.target
+    {
+        return Err("PROXY_OWNERSHIP_CHANGED".into());
+    }
+    notify()?;
+    if settings()? != owned.target || journal()?.as_ref() != Some(&owned) {
+        return Err("PROXY_OWNERSHIP_CHANGED".into());
+    }
+    Ok(owned.target.status())
+}
+
+pub(crate) fn refresh_owned_windows_proxy(app: &AppHandle) -> Result<ProxyStatus, String> {
+    refresh_checked(|| load_journal(app), read_wininet_settings, notify_wininet)
+}
+
 pub(crate) fn enable_owned_windows_proxy(
     app: &AppHandle,
     confirm_runtime: impl FnOnce() -> Result<(), String>,
@@ -593,6 +627,95 @@ mod tests {
             fail_write: None,
             fail_save: false,
         }
+    }
+    #[test]
+    fn refresh_notifies_once_keeps_proxy_active_and_preserves_rollback() {
+        let mut fake = backend();
+        let original = fake.current.clone();
+        let owned = enable_transaction(&mut fake, None).unwrap();
+        let mut notifications = 0;
+        let status = refresh_checked(
+            || Ok(fake.journal.clone()),
+            || Ok(fake.current.clone()),
+            || {
+                notifications += 1;
+                assert_eq!(fake.current, owned.target);
+                assert_eq!(fake.journal.as_ref(), Some(&owned));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(notifications, 1);
+        assert!(status.enabled);
+        assert_eq!(fake.writes, 1);
+        restore_transaction(&mut fake, &owned).unwrap();
+        assert_eq!(fake.current, original);
+        assert!(fake.journal.is_none());
+    }
+    #[test]
+    fn refresh_rejects_missing_foreign_prepared_legacy_or_changed_proxy_before_notification() {
+        let mut fake = backend();
+        let owned = enable_transaction(&mut fake, None).unwrap();
+        let mut foreign = owned.clone();
+        foreign.owner_pid = 0;
+        let mut prepared = owned.clone();
+        prepared.applied = false;
+        let mut legacy = owned.clone();
+        legacy.target = ProxySettings::legacy_target();
+        let mut changed = fake.current.clone();
+        changed.pac = owned.original.pac.clone();
+        for (journal, settings) in [
+            (None, &fake.current),
+            (Some(foreign), &fake.current),
+            (Some(prepared), &fake.current),
+            (Some(legacy.clone()), &legacy.target),
+            (Some(owned), &changed),
+        ] {
+            assert!(refresh_checked(
+                || Ok(journal.clone()),
+                || Ok(settings.clone()),
+                || panic!("invalid owner must not be notified")
+            )
+            .is_err());
+        }
+    }
+    #[test]
+    fn refresh_rejects_failed_notification_and_unconfirmed_readback() {
+        let mut fake = backend();
+        let owned = enable_transaction(&mut fake, None).unwrap();
+        let failure = refresh_checked(
+            || Ok(fake.journal.clone()),
+            || Ok(fake.current.clone()),
+            || Err("notification failed".into()),
+        );
+        assert_eq!(failure.unwrap_err(), "notification failed");
+        let mut foreign = fake.current.clone();
+        foreign.bypass.clear();
+        let mut changed = owned.clone();
+        changed.original.pac.clear();
+        for (after_journal, after_settings) in [
+            (None, Ok(fake.current.clone())),
+            (Some(changed), Ok(fake.current.clone())),
+            (Some(owned.clone()), Ok(foreign)),
+            (Some(owned.clone()), Err("unavailable".into())),
+        ] {
+            let mut journals = [Some(owned.clone()), after_journal].into_iter();
+            let mut settings = [Ok(fake.current.clone()), after_settings].into_iter();
+            let mut notified = false;
+            let result = refresh_checked(
+                || Ok(journals.next().unwrap()),
+                || settings.next().unwrap(),
+                || {
+                    notified = true;
+                    Ok(())
+                },
+            );
+            assert!(notified && result.is_err());
+        }
+        assert_eq!(fake.journal.as_ref(), Some(&owned));
+        assert_eq!(fake.current, owned.target);
+        restore_transaction(&mut fake, &owned).unwrap();
+        assert_eq!(fake.current, owned.original);
     }
     #[test]
     fn failed_restore_observation_preserves_journal_before_and_after_write() {

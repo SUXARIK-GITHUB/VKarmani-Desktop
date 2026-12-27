@@ -939,13 +939,15 @@ function mapSessionFromPayload(
 }
 
 function proxyStatusFromRuntime(runtime: RuntimeStatus): ProxyStatus {
+  // Native leaves a false Autodetect placeholder when the entire WinINet read failed.
+  const unknown = runtime.bridge === 'tauri' && typeof runtime.systemProxyEnabled !== 'boolean';
   return {
-    enabled: Boolean(runtime.systemProxyEnabled),
+    enabled: unknown ? null : Boolean(runtime.systemProxyEnabled),
     server: runtime.proxyServer,
     bypass: runtime.proxyBypass,
     method: runtime.bridge === 'tauri' ? 'wininet-api' : 'mock',
-    autoConfigUrl: runtime.proxyAutoConfigUrl,
-    autoDetect: runtime.proxyAutoDetect,
+    autoConfigUrl: unknown ? undefined : runtime.proxyAutoConfigUrl,
+    autoDetect: unknown ? undefined : runtime.proxyAutoDetect,
     scope: 'current-user',
     checkedAt: new Date().toLocaleString('ru-RU')
   };
@@ -966,6 +968,7 @@ export class RemnawaveClient {
   private profileSyncInfo: ProfileSyncInfo = emptyProfileSyncInfo();
   private lastProbe: ConnectivityProbe | null = null;
   private connectivityProbeGeneration = 0;
+  private proxyObservationGeneration = 0;
   private runtimeSnapshotInFlight: Promise<{ runtime: RuntimeStatus; proxyStatus: ProxyStatus; diagnostics: DiagnosticsSnapshot }> | null = null;
 
   constructor(
@@ -1216,9 +1219,14 @@ export class RemnawaveClient {
     return getNativeProxyStatus();
   }
 
-  async applySystemProxy(enabled: boolean): Promise<ProxyStatus> {
+  async applySystemProxy(enabled: boolean, runtime?: RuntimeStatus, refresh = false): Promise<ProxyStatus> {
     await previewDelay(80);
-    return setNativeSystemProxy(enabled);
+    try {
+      return await setNativeSystemProxy(enabled, runtime?.configPath, runtime?.runtimeId, refresh);
+    } finally {
+      // A failed command may still have changed WinINet before reporting the error.
+      this.proxyObservationGeneration++;
+    }
   }
 
   async runConnectivityProbe(): Promise<ConnectivityProbe> {
@@ -1440,7 +1448,7 @@ export class RemnawaveClient {
       runtime.corePath ? `[runtime] core: ${runtime.corePath}` : '[runtime] xray.exe ещё не найден.',
       runtime.configPath ? `[runtime] config: ${runtime.configPath}` : '[runtime] config ещё не собран.',
       runtime.logPath ? `[runtime] log: ${runtime.logPath}` : '[runtime] лог-файл ещё не создан.',
-      `[proxy] ${proxyStatus.enabled ? `включён → ${proxyStatus.server}` : 'выключен'}`,
+      `[proxy] ${proxyStatus.enabled === null ? '—' : proxyStatus.enabled ? `включён → ${proxyStatus.server}` : 'выключен'}`,
       `[profile] ${this.profileSyncInfo.message ?? 'Синхронизация ещё не запускалась.'}`,
       probeLine,
       ...(nativeLogLines.length ? nativeLogLines : ['[runtime] Нативный runtime-log пока пуст. Демо-строки больше не подмешиваются.'])
@@ -1456,7 +1464,7 @@ export class RemnawaveClient {
 
     const dnsMode = runtime.networkMode === 'tun'
       ? 'Маршруты Windows направляют выбранный трафик в TUN-интерфейс Xray; system proxy не требуется'
-      : proxyStatus.enabled
+      : proxyStatus.enabled === null ? '—' : proxyStatus.enabled
         ? 'Windows system proxy направляет HTTP/HTTPS трафик в локальный Xray HTTP inbound'
         : runtime.launchMode === 'xray-sidecar'
           ? 'Локальный Xray sidecar активен; системный proxy выключен'
@@ -1480,10 +1488,17 @@ export class RemnawaveClient {
 
     this.runtimeSnapshotInFlight = (async () => {
       await previewDelay(80);
-      const [runtime, nativeLogLines] = await Promise.all([
-        this.loadRuntimeStatus(),
-        readNativeRuntimeLog(16)
-      ]);
+      let runtime: RuntimeStatus;
+      let nativeLogLines: string[];
+      let observedGeneration: number;
+      // Finish both pending polls before repeating a read that overlapped a proxy change.
+      do {
+        observedGeneration = this.proxyObservationGeneration;
+        [runtime, nativeLogLines] = await Promise.all([
+          this.loadRuntimeStatus(),
+          readNativeRuntimeLog(16)
+        ]);
+      } while (observedGeneration !== this.proxyObservationGeneration);
       const proxyStatus = proxyStatusFromRuntime(runtime);
 
       return {

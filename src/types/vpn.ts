@@ -193,7 +193,7 @@ export interface RuntimeStatus {
   lastPreparedServerFingerprint?: string;
   lastPreparedAt?: string;
   lastExitCode?: number;
-  systemProxyEnabled?: boolean;
+  systemProxyEnabled?: boolean | null;
   proxyServer?: string;
   proxyBypass?: string;
   networkMode?: TunnelMode;
@@ -209,18 +209,18 @@ export interface RuntimeStatus {
   subscriptionRefreshAfter?: number;
   reconnectAttempt?: number;
   proxyOwnership?: string;
-  proxyAutoConfigUrl?: string;
+  proxyAutoConfigUrl?: string | null;
   proxyAutoDetect?: boolean;
 }
 
 export interface ProxyStatus {
-  enabled: boolean;
+  enabled: boolean | null;
   server?: string;
   bypass?: string;
   method: ProxyMethod;
   scope: 'current-user';
   checkedAt: string;
-  autoConfigUrl?: string;
+  autoConfigUrl?: string | null;
   autoDetect?: boolean;
 }
 

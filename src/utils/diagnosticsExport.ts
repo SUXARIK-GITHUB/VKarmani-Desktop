@@ -81,6 +81,19 @@ export function supportRedactor(session: RemnawaveSession | null) {
       .replace(/(?:access[_-]?key|user[_-]?id|password|token|secret|credential)\s*["']?\s*[:=]\s*["']?[^\s,;"']+/gi,'[redacted-secret]').slice(0, 4096);
   };
 }
+
+export function proxyFacts(proxy: ProxyStatus) {
+  const unknown = typeof proxy.enabled !== 'boolean';
+  const native = proxy.method !== 'mock';
+  return {
+    enabled: unknown ? null : proxy.enabled,
+    autoDetect: unknown || (native && typeof proxy.autoDetect !== 'boolean') ? null : proxy.autoDetect,
+    // WinINet returns null for a confirmed empty PAC. A missing field is unobserved.
+    hasPac: unknown || (native && proxy.autoConfigUrl === undefined) ? null : Boolean(proxy.autoConfigUrl),
+    method: proxy.method
+  };
+}
+
 export function createSafeDiagnosticsPayload(input: SafeDiagnosticsExportInput): string {
   const text = supportRedactor(input.session);
   const runtime = input.runtimeStatus;
@@ -91,7 +104,7 @@ export function createSafeDiagnosticsPayload(input: SafeDiagnosticsExportInput):
     privacyNotice: 'Credential, account identity, URLs, raw config, headers, DPAPI plaintext and device identifiers are omitted. Logs are bounded and redacted.',
     appVersion: text(input.appVersion),
     runtime: runtime && {bridge:runtime.bridge,coreFound:runtime.coreInstalled,active:runtime.tunnelActive,mode:runtime.networkMode,pid:runtime.xrayPid,revision:runtime.runtimeRevision,configHash:runtime.runtimeConfigHash,operation:operation(runtime.operation),lastOperation:operation(runtime.lastOperation),proxyOwnership:text(runtime.proxyOwnership),routeOwnership:text(runtime.routeOwnership),ownedRouteCount:runtime.ownedRoutes?.length ?? 0,reconnectAttempt:runtime.reconnectAttempt,lastExitCode:runtime.lastExitCode},
-    proxy: {enabled:input.proxyStatus.enabled,autoDetect:input.proxyStatus.autoDetect,hasPac:Boolean(input.proxyStatus.autoConfigUrl),method:input.proxyStatus.method},
+    proxy: proxyFacts(input.proxyStatus),
     probe: input.connectivityProbe && {success:input.connectivityProbe.success,httpPortOpen:input.connectivityProbe.httpPortOpen,socksPortOpen:input.connectivityProbe.socksPortOpen,latencyMs:input.connectivityProbe.latencyMs,checkedAt:text(input.connectivityProbe.checkedAt),message:text(input.connectivityProbe.message)},
     traffic: {source:input.trafficSnapshot?.source ?? 'unavailable',checkedAt:text(input.trafficSnapshot?.checkedAt),runtimeId:text(input.trafficSnapshot?.runtimeId),sessionId:input.trafficSnapshot?.sessionId,receivedBytes:input.trafficSnapshot?.source === 'unavailable' ? null : input.trafficSnapshot?.receivedBytes,sentBytes:input.trafficSnapshot?.source === 'unavailable' ? null : input.trafficSnapshot?.sentBytes,unavailableReason:text(input.trafficSnapshot?.unavailableReason),sampleCount:input.trafficSampleCount ?? 0,baseline:'first measured counters; gaps and source transitions are not estimated'},
     packetLoss: {source:'unavailable',value:null,reason:'No end-to-end packet-loss sampler; HTTP/TCP failures and interface discards are different metrics.'},

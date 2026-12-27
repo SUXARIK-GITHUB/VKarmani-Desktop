@@ -361,7 +361,9 @@ export async function getNativeProxyStatus(): Promise<ProxyStatus> {
   return invokeTauri<ProxyStatus>('proxy_status');
 }
 
-export async function setNativeSystemProxy(enabled: boolean, expectedConfigPath?: string): Promise<ProxyStatus> {
+export async function setNativeSystemProxy(
+  enabled: boolean, expectedConfigPath?: string, expectedRuntimeId?: string, refresh = false
+): Promise<ProxyStatus> {
   if (!isTauriRuntime) {
     return {
       enabled,
@@ -373,7 +375,7 @@ export async function setNativeSystemProxy(enabled: boolean, expectedConfigPath?
     };
   }
 
-  return invokeTauri<ProxyStatus>('set_system_proxy', { enabled, expectedConfigPath });
+  return invokeTauri<ProxyStatus>('set_system_proxy', { enabled, expectedConfigPath, expectedRuntimeId, refresh });
 }
 
 export async function rollbackFailedNativeConnect(expectedConfigPath: string): Promise<RuntimeStatus> {

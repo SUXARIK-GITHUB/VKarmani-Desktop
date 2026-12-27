@@ -130,7 +130,7 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
     message: isTauriRuntime ? 'Runtime загружается…' : 'Работаем в web preview.'
   });
   const [proxyStatus, setProxyStatus] = useState<ProxyStatus>({
-    enabled: false,
+    enabled: isTauriRuntime ? null : false,
     method: isTauriRuntime ? 'wininet-registry' : 'mock',
     scope: 'current-user',
     checkedAt: new Date().toLocaleString('ru-RU')
@@ -1543,27 +1543,35 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
   }
 
   async function handleRestartSystemProxy() {
+    if (proxyStatusRef.current.enabled === null) {
+      void refreshDiagnosticsAndRuntime();
+      return;
+    }
     if (connectionStateRef.current !== 'connected' || !proxyStatusRef.current.enabled) {
       pushToast(tr(language, 'Системный proxy сейчас не запущен.', 'System proxy is not active now.'), 'info');
       return;
     }
 
+    const runtime = runtimeStatusRef.current;
+    const epoch = recoveryEpochRef.current;
+    const attempt = connectionAttemptSeqRef.current;
+    const isCurrent = () => epoch === recoveryEpochRef.current && attempt === connectionAttemptSeqRef.current
+      && connectionStateRef.current === 'connected' && runtime.runtimeId === runtimeStatusRef.current.runtimeId;
+    const failure = tr(language, 'Не удалось перезапустить proxy.', 'Failed to restart proxy.');
     await runActionOnce('proxy', async () => {
       try {
-        await remnawaveClient.applySystemProxy(false);
-        await sleep(350);
-        const nextProxy = await remnawaveClient.applySystemProxy(true);
+        if (!runtime.configPath || !runtime.runtimeId) throw new Error(failure);
+        const nextProxy = await remnawaveClient.applySystemProxy(true, runtime, true);
+        if (!isCurrent()) return;
+        if (nextProxy?.enabled !== true) throw new Error(failure);
         setProxyStatus(nextProxy);
         void refreshDiagnosticsAndRuntime();
         pushToast(tr(language, 'Прокси перезапущен.', 'Proxy restarted.'), 'success');
         void writeNativeRoutingLog('Системный proxy перезапущен из меню tray.', nextProxy.server ?? '127.0.0.1:10809');
       } catch (error) {
-        pushToast(
-          error instanceof Error
-            ? error.message
-            : tr(language, 'Не удалось перезапустить proxy.', 'Failed to restart proxy.'),
-          'error'
-        );
+        if (!isCurrent()) return;
+        void refreshDiagnosticsAndRuntime();
+        pushToast(error instanceof Error ? error.message : failure, 'error');
       }
     });
   }
