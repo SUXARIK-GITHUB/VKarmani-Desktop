@@ -356,6 +356,14 @@ pub(crate) fn resolve_socket_addresses(
     host: &str,
     port: u16,
 ) -> Result<Vec<std::net::SocketAddr>, String> {
+    resolve_with_ping_permit(host, port, None)
+}
+
+pub(crate) fn resolve_with_ping_permit(
+    host: &str,
+    port: u16,
+    permit: Option<std::sync::Arc<PingPermit>>,
+) -> Result<Vec<std::net::SocketAddr>, String> {
     let normalized = normalize_socket_host(host);
     if normalized.is_empty() || normalized.len() > 253 || normalized.contains('\0') || port == 0 {
         return Err("Invalid socket endpoint".into());
@@ -382,6 +390,8 @@ pub(crate) fn resolve_socket_addresses(
                 WORKERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             }
         }
+        // A caller timeout cannot stop the resolver or release its ping slot.
+        let _permit = permit;
         let _worker = Worker;
         let result = (normalized.as_str(), port)
             .to_socket_addrs()

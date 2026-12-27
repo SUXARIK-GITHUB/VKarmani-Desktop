@@ -53,8 +53,8 @@ describe('bounded ping batch and atomic generation commit', () => {
   });
   it('keeps successful results when other entries reject or are unreachable', async () => {
     const targets=[server('ok'),server('bad'),server('closed')];
-    const batch=await runPingBatch(targets,async s=>{if(s.id==='bad')throw new Error('closed');return s.id==='closed'?{...probe(),success:false}:probe(11);},new AbortController().signal);
-    expect(batch).toMatchObject({success:1,unreachable:2,timeout:0,cancelled:0});
+    const batch=await runPingBatch(targets,async s=>{if(s.id==='bad')throw new Error('closed');return s.id==='closed'?{...probe(),success:false,message:'reason=DIRECT_CONNECT_ERROR:10061;'}:probe(11);},new AbortController().signal);
+    expect(batch).toMatchObject({success:1,unreachable:1,notMeasured:1,timeout:0,cancelled:0});
   });
   it('ignores old results after refresh/replacement even if the same IDs remain', async () => {
     const original=[server('same',0)];const batch=await runPingBatch(original,async()=>probe(),new AbortController().signal);
@@ -62,17 +62,55 @@ describe('bounded ping batch and atomic generation commit', () => {
   });
   it('cancels without starting queued entries, cleans listeners/timers and cannot commit cancelled latencies', async () => {
     vi.useFakeTimers({toFake:['setTimeout','clearTimeout','performance']});
+    const finish: ((result: ConnectivityProbe) => void)[] = [];
     try {
       const controller=new AbortController();let called=0,settled=false;const targets=Array.from({length:11},(_,i)=>server(String(i),i));
-      const pending=runPingBatch(targets,()=>{called++;return new Promise(()=>{});},controller.signal).then(batch=>{settled=true;return batch;});
+      const pending=runPingBatch(targets,()=>{called++;return new Promise(resolve=>finish.push(resolve));},controller.signal).then(batch=>{settled=true;return batch;});
       await Promise.resolve();controller.abort();await Promise.resolve();expect(settled).toBe(false);
       await vi.advanceTimersByTimeAsync(PING_ITEM_TIMEOUT_MS);const batch=await pending;
       expect(called).toBe(4);expect(batch.cancelled).toBe(11);expect(applyPingBatch(targets,targets,batch)).toEqual(targets);expect(vi.getTimerCount()).toBe(0);
-    } finally {vi.useRealTimers();}
+    } finally {
+      for (const resolve of finish) resolve(probe());
+      await vi.advanceTimersByTimeAsync(0);
+      vi.useRealTimers();
+    }
   });
-  it('bounds all-timeout batches and marks unstarted targets without unbounded native admission', async () => {
+  it('retains the four IPC slots across a local deadline, cancellation and another click', async () => {
     vi.useFakeTimers({toFake:['setTimeout','clearTimeout','performance']});
-    try {const targets=Array.from({length:500},(_,i)=>server(String(i),i));let called=0;const pending=runPingBatch(targets,()=>{called++;return new Promise(()=>{});},new AbortController().signal);await vi.advanceTimersByTimeAsync(PING_BATCH_TIMEOUT_MS);const batch=await pending;expect(batch.timeout).toBe(500);expect(batch.durationMs).toBeLessThanOrEqual(PING_BATCH_TIMEOUT_MS);expect(called).toBe(28);expect(vi.getTimerCount()).toBe(0);}finally{vi.useRealTimers();}
+    const finish: ((result: ConnectivityProbe) => void)[] = [];
+    try {
+      const targets = Array.from({length:500}, (_,i) => server(String(i), i, 50));
+      const pending = runPingBatch(targets, () => new Promise(resolve => finish.push(resolve)), new AbortController().signal);
+      await vi.advanceTimersByTimeAsync(PING_BATCH_TIMEOUT_MS);
+      const batch = await pending;
+      expect.soft(finish).toHaveLength(4);
+      expect.soft(batch).toMatchObject({timeout:0, unreachable:0, notMeasured:500});
+      expect.soft(batch.durationMs).toBeLessThanOrEqual(PING_BATCH_TIMEOUT_MS);
+      expect.soft(vi.getTimerCount()).toBe(0);
+      expect.soft(applyPingBatch(targets, targets, batch) === targets).toBe(true);
+      const next = vi.fn(async () => probe(19));
+      await runPingBatch([targets[0]], next, new AbortController().signal);
+      expect.soft(next).not.toHaveBeenCalled();
+      finish.forEach(resolve => resolve(probe(999)));
+      await vi.advanceTimersByTimeAsync(0);
+      expect.soft(applyPingBatch(targets, targets, batch)[0].latency).toBe(50);
+      expect((await runPingBatch([targets[0]], next, new AbortController().signal)).success).toBe(1);
+    } finally {
+      finish.forEach(resolve => resolve(probe()));
+      await vi.advanceTimersByTimeAsync(0);
+      vi.useRealTimers();
+    }
+  });
+  it('distinguishes confirmed failures from an unavailable helper and invalid probes', async () => {
+    const targets = ['DNS_TIMEOUT: late','PING_BUSY','PING_WORKER_FAILED','malformed','refused','ok'].map((k,i)=>server(k,i,33));
+    const batch = await runPingBatch(targets, async row => {
+      if (row.id === 'ok') return probe(15);
+      if (row.id === 'refused') return {...probe(), success:false, message:'reason=DIRECT_CONNECT_ERROR:10061;'};
+      if (row.id === 'malformed') return probe(NaN);
+      throw new Error(row.id);
+    }, new AbortController().signal);
+    expect(batch).toMatchObject({timeout:1, unreachable:1, notMeasured:3, success:1});
+    expect(applyPingBatch(targets, targets, batch).map(row=>row.latency)).toEqual([null,33,33,33,null,15]);
   });
   it('setting toggle during batch changes final display only, never source indices/selection', async () => {
     const targets=[server('A',0),server('B',1)];const batch=await runPingBatch(targets,async s=>probe(s.id==='A'?50:10),new AbortController().signal);const done=applyPingBatch(targets,targets,batch);expect(order(done,true)).toEqual(['B','A']);expect(order(done)).toEqual(['A','B']);expect(done.map(s=>s.sourceOrder)).toEqual([0,1]);

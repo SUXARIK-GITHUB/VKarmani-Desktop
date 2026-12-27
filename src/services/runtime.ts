@@ -80,7 +80,6 @@ const NATIVE_COMMAND_TIMEOUTS_MS: Record<string, number> = {
   revoke_hwid_device: 20000,
   connectivity_probe: 12000,
   repair_runtime_environment: 30000,
-  server_ping: 9000,
   traffic_snapshot: 7000,
   runtime_status: 9000,
   proxy_status: 9000,
@@ -384,7 +383,7 @@ export async function rollbackFailedNativeConnect(expectedConfigPath: string): P
 
 
 
-export async function pingNativeServer(server: VpnServer): Promise<ConnectivityProbe> {
+export async function pingNativeServer(server: VpnServer, signal?: AbortSignal): Promise<ConnectivityProbe> {
   const endpoint = getServerPingEndpoint(server);
 
   if (!endpoint) {
@@ -398,7 +397,10 @@ export async function pingNativeServer(server: VpnServer): Promise<ConnectivityP
       message:'Endpoint measurement requires the native runtime; preview contains no synthetic latency.' };
   }
 
-  return invokeTauri<ConnectivityProbe>('server_ping', { host, port });
+  // The ping batch owns the deadline and distinguishes it from native completion.
+  const { invoke } = await import('@tauri-apps/api/core');
+  if (signal?.aborted) throw new Error('PING_CANCELLED');
+  return invoke<ConnectivityProbe>('server_ping', { host, port });
 }
 
 export async function beginNativeTrafficSession(): Promise<number> {

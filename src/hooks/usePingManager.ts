@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import { tr } from '../i18n';
 import { getServerPingEndpoint, pingNativeServer, writeNativeInterfaceLog, writeNativeRoutingLog } from '../services/runtime';
-import { applyPingBatch, runPingBatch } from '../utils/pingBatch';
+import { applyPingBatch, hasPingCapacity, onPingCapacity, PING_BATCH_TIMEOUT_MS, runPingBatch } from '../utils/pingBatch';
 import { EMPTY_PING_PROGRESS, type PingProgressState } from '../types/appState';
 import type { AppSettings, ConnectivityProbe, ConnectionState, RuntimeStatus, ToastItem, VpnServer } from '../types/vpn';
 
@@ -23,7 +23,6 @@ interface UsePingManagerArgs {
 interface PingOptions {
   silent?: boolean;
   reason?: string;
-  activeOnly?: boolean;
 }
 
 export function usePingManager({
@@ -52,33 +51,32 @@ export function usePingManager({
   const runIdRef = useRef(0);
   const autoRunIdRef = useRef(0);
   const inFlightRef = useRef(false);
+  const pauseRef = useRef<{ wait: Promise<void>; resume: () => void } | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
   const autoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
-  const lastActiveRuntimeRef = useRef(runtimeStatus.runtimeId);
-  const pendingRuntimeRefreshRef = useRef(false);
   const pendingFullReasonRef = useRef<string | null>(null);
   const drainFullRef = useRef<() => void>(() => {});
   const onMeasurementsRef = useRef(onMeasurementsCommitted);
   useEffect(() => { onMeasurementsRef.current = onMeasurementsCommitted; }, [onMeasurementsCommitted]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     serversRef.current = servers;
   }, [servers]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     connectionStateRef.current = connectionState;
   }, [connectionState]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     selectedServerIdRef.current = selectedServerId;
   }, [selectedServerId]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     connectedServerIdRef.current = connectedServerId;
   }, [connectedServerId]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     runtimeStatusRef.current = runtimeStatus;
   }, [runtimeStatus]);
 
@@ -92,35 +90,49 @@ export function usePingManager({
     return serversRef.current.filter((server) => server.runtimeTemplate?.profileKind === 'auto' || Boolean(getServerPingEndpoint(server)));
   }, []);
 
-  const cancelPing = useCallback((preserveFullRefresh = false) => {
+  const cancelPing = useCallback(() => {
     runIdRef.current++;
     autoRunIdRef.current++;
     controllerRef.current?.abort();
     if (autoTimerRef.current !== null) clearTimeout(autoTimerRef.current);
     autoTimerRef.current = null;
-    if (!preserveFullRefresh) pendingFullReasonRef.current = null;
-    // Started IPC probes retain their bounded lease until completion. Aborting
-    // rejects results and queued work, but does not admit a second worker pool.
-    if (!inFlightRef.current && mountedRef.current) {
+    pendingFullReasonRef.current = null;
+    pauseRef.current?.resume();
+    pauseRef.current = null;
+    // Drop cancelled progress now. Started IPC calls keep their own slots.
+    if (mountedRef.current) {
       setIsCheckingPing(false); setCheckingPingServerIds([]); setPingProgress(EMPTY_PING_PROGRESS);
-      drainFullRef.current();
     }
   }, []);
 
   const refreshPing = useCallback(async (options: PingOptions = {}) => {
-    if (inFlightRef.current) return;
+    if (inFlightRef.current) {
+      // Coalesce a retry while the cancelled batch drains, including after a failed sync.
+      if (controllerRef.current?.signal.aborted) pendingFullReasonRef.current ??= options.reason ?? 'manual';
+      return;
+    }
+    if (runtimeStatusRef.current.operation || connectionStateRef.current === 'connecting'
+        || connectionStateRef.current === 'disconnecting' || !hasPingCapacity()) {
+      pendingFullReasonRef.current ??= options.reason ?? 'manual';
+      return;
+    }
     const snapshot = serversRef.current;
+    const runtimeAtStart = runtimeStatusRef.current.runtimeId;
     const activeId = connectionStateRef.current === 'connected'
       ? connectedServerIdRef.current || runtimeStatusRef.current.lastPreparedServerId || selectedServerIdRef.current : selectedServerIdRef.current;
-    const targets = getPingableServers().filter(server => !options.activeOnly || server.id === activeId);
+    const targets = getPingableServers();
     if (!targets.length) return;
-    if (!options.activeOnly) {
-      pendingFullReasonRef.current = null;
-      if (autoTimerRef.current !== null) clearTimeout(autoTimerRef.current);
-      autoTimerRef.current = null;
-    }
+    pendingFullReasonRef.current = null;
+    if (autoTimerRef.current !== null) clearTimeout(autoTimerRef.current);
+    autoTimerRef.current = null;
     const runId = ++runIdRef.current;
     const controller = new AbortController(); controllerRef.current = controller;
+    // Expiry closes admission, explicit cancellation invalidates the batch.
+    let expired = false;
+    const deadline = setTimeout(() => {
+      expired = true;
+      pauseRef.current?.resume();
+    }, PING_BATCH_TIMEOUT_MS);
 
     inFlightRef.current = true;
     setIsCheckingPing(true);
@@ -132,22 +144,26 @@ export function usePingManager({
     try {
       const batch = await runPingBatch(targets, pingNativeServer, controller.signal, completed => {
         if (runIdRef.current === runId && mountedRef.current) setPingProgress({ active: true, total: targets.length, completed, success: 0, failed: 0 });
-      });
+      }, () => pauseRef.current?.wait, () => expired);
       if (runIdRef.current !== runId || controller.signal.aborted || !mountedRef.current || serversRef.current !== snapshot) return;
       const measured = applyPingBatch(snapshot, snapshot, batch);
-      if (onMeasurementsRef.current?.(measured, snapshot) === false) return;
-      serversRef.current = measured;
-      setServers(measured);
-      const probe = batch.results.find(result => result.id === activeId)?.probe;
+      if (measured !== snapshot) {
+        if (onMeasurementsRef.current?.(measured, snapshot) === false) return;
+        serversRef.current = measured;
+        setServers(measured);
+      }
+      const probe = batch.results.find(result => result.id === activeId && result.status !== 'not-measured')?.probe;
       const currentId = connectionStateRef.current === 'connected'
         ? connectedServerIdRef.current || runtimeStatusRef.current.lastPreparedServerId || selectedServerIdRef.current : selectedServerIdRef.current;
-      if (probe && activeId === currentId) setConnectivityProbe(probe);
+      if (probe && activeId === currentId && runtimeAtStart === runtimeStatusRef.current.runtimeId
+          && !runtimeStatusRef.current.operation) setConnectivityProbe(probe);
       void writeNativeRoutingLog('Ping batch complete.', `total=${targets.length}; success=${batch.success}; timeout=${batch.timeout}; unreachable=${batch.unreachable}; cancelled=${batch.cancelled}; durationMs=${Math.round(batch.durationMs)}`);
-      void refreshDiagnosticsAndRuntime();
+      if (measured !== snapshot) void refreshDiagnosticsAndRuntime();
       if (!options.silent) pushToast(tr(languageRef.current,
         `Пинг: ${batch.success}/${targets.length}; timeout: ${batch.timeout}; недоступны: ${batch.unreachable}; ${Math.round(batch.durationMs)} мс.`,
         `Ping: ${batch.success}/${targets.length}; timeout: ${batch.timeout}; unreachable: ${batch.unreachable}; ${Math.round(batch.durationMs)} ms.`), batch.success ? 'success' : 'info');
     } finally {
+      clearTimeout(deadline);
       if (controllerRef.current === controller) {
         inFlightRef.current = false; controllerRef.current = null;
         if (mountedRef.current) {
@@ -182,40 +198,33 @@ export function usePingManager({
     };
   }, [scheduleAutoPing]);
 
-  useEffect(() => {
-    if (connectionState !== 'connected') return;
-    const previousRuntime = lastActiveRuntimeRef.current;
-    if (previousRuntime && !runtimeStatus.runtimeId) {
-      pendingRuntimeRefreshRef.current = true;
-      if (inFlightRef.current) cancelPing(true);
-      return;
-    }
-    if (runtimeStatus.runtimeId) lastActiveRuntimeRef.current = runtimeStatus.runtimeId;
-    const runtimeChanged = Boolean(previousRuntime && runtimeStatus.runtimeId && previousRuntime !== runtimeStatus.runtimeId);
-    if (runtimeChanged) {
-      pendingRuntimeRefreshRef.current = true;
-      cancelPing(true);
-    }
-    const checkActive = (force = false) => {
-      const id = connectedServerIdRef.current || runtimeStatusRef.current.lastPreparedServerId || selectedServerIdRef.current;
-      const server = serversRef.current.find(item => item.id === id);
-      const checked = server?.latencyCheckedAt ? Date.parse(server.latencyCheckedAt) : NaN;
-      const fresh = (server?.latencyStatus === 'ok' || server?.latencyStatus === 'failed') && Number.isFinite(checked) && Date.now()-checked >= 0 && Date.now()-checked < 60000;
-      if (server && !inFlightRef.current && (force || pendingRuntimeRefreshRef.current || !fresh)) {
-        pendingRuntimeRefreshRef.current = false;
-        void refreshPing({silent:true,reason:'active-profile',activeOnly:true});
-      }
-    };
-    const timer = window.setTimeout(() => checkActive(runtimeChanged), 450);
-    // Focus/pageshow invalidate latency after sleep/resume; never modify VPN state.
-    const resume = () => checkActive(true);
-    window.addEventListener('focus', resume); window.addEventListener('pageshow', resume);
-    return () => { window.clearTimeout(timer); window.removeEventListener('focus',resume);window.removeEventListener('pageshow',resume); };
-  }, [connectionState, connectedServerId, runtimeStatus.xrayPid, runtimeStatus.runtimeId, isCheckingPing, refreshPing, cancelPing]);
+  // Only a successful catalog commit or an explicit click starts a batch.
+  // Resume one deferred request when the old native IPC calls actually settle.
+  useEffect(() => onPingCapacity(() => {
+    if (autoTimerRef.current === null && !inFlightRef.current) drainFullRef.current();
+  }), []);
 
   // Catalog replacements invalidate application by snapshot identity, but let
   // the bounded old batch drain before a coalesced full refresh starts.
-  useEffect(() => { if (inFlightRef.current) cancelPing(true); }, [connectionState, selectedServerId, connectedServerId, cancelPing]);
+  const operationActive = Boolean(runtimeStatus.operation);
+  useLayoutEffect(() => {
+    if (operationActive || connectionState === 'connecting' || connectionState === 'disconnecting') {
+      // Keep started IPC calls and their results. Resume the same queue at
+      // its first unstarted target, without measuring completed rows twice.
+      if (inFlightRef.current && !pauseRef.current) {
+        let resume!: () => void;
+        const wait = new Promise<void>(resolve => { resume = resolve; });
+        pauseRef.current = { wait, resume };
+      }
+    } else {
+      pauseRef.current?.resume();
+      pauseRef.current = null;
+    }
+  }, [connectionState, operationActive]);
+  useEffect(() => {
+    if (!operationActive && connectionState !== 'connecting' && connectionState !== 'disconnecting'
+        && !inFlightRef.current && autoTimerRef.current === null) drainFullRef.current();
+  }, [connectionState, operationActive]);
   useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; cancelPing(); };

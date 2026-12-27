@@ -1181,7 +1181,6 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
   }
 
   function nextConnectionAttemptId() {
-    cancelPing();
     connectionAttemptSeqRef.current += 1;
     return connectionAttemptSeqRef.current;
   }
@@ -2068,6 +2067,7 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
         serversRef.current = serverPool;
         setServers(serverPool);
         saveLastKnownServers(serverPool);
+        scheduleAutoPing('authorized-profile');
         setFavoriteServerIds((current) => migrateServerReferences(serverPool, current).filter((id) => serverPool.some((server: VpnServer) => server.id === id)));
         setProfileSyncInfo(remnawaveClient.getProfileSyncInfo());
 

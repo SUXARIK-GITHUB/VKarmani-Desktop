@@ -1959,13 +1959,13 @@ fn owned_listeners_do_not_publish_tun_egress_or_a_public_ip() {
 pub(crate) fn server_ping_blocking(
     host: String,
     port: u16,
-    _app: Option<AppHandle>,
+    permit: std::sync::Arc<PingPermit>,
 ) -> Result<ConnectivityProbe, String> {
     let normalized_host = normalize_socket_host(&host);
     if normalized_host.is_empty() || port == 0 {
         return Err("PING_INVALID_ENDPOINT".into());
     }
-    let mut addresses = resolve_socket_addresses(&normalized_host, port)?;
+    let mut addresses = resolve_with_ping_permit(&normalized_host, port, Some(permit.clone()))?;
     addresses.sort_by_key(|address| !address.is_ipv4());
     addresses.dedup();
     addresses.truncate(16);
@@ -2017,7 +2017,7 @@ pub(crate) fn server_ping_blocking(
 }
 
 static PING_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-struct PingPermit;
+pub(crate) struct PingPermit;
 impl PingPermit {
     fn acquire() -> Result<Self, String> {
         PING_IN_FLIGHT
@@ -2040,15 +2040,12 @@ impl Drop for PingPermit {
 pub(crate) async fn server_ping(
     host: String,
     port: u16,
-    app: AppHandle,
+    _app: AppHandle,
 ) -> Result<ConnectivityProbe, String> {
-    let permit = PingPermit::acquire()?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let _permit = permit;
-        server_ping_blocking(host, port, Some(app))
-    })
-    .await
-    .map_err(|error| format!("Проверка пинга была прервана: {error}"))?
+    let permit = std::sync::Arc::new(PingPermit::acquire()?);
+    tauri::async_runtime::spawn_blocking(move || server_ping_blocking(host, port, permit))
+        .await
+        .map_err(|error| format!("Проверка пинга была прервана: {error}"))?
 }
 
 pub(crate) fn query_client_stats(
@@ -2766,10 +2763,19 @@ mod ping_budget_tests {
     use super::*;
     #[test]
     fn renderer_cancellation_cannot_accumulate_unbounded_native_ping_tasks() {
-        let permits = (0..4)
-            .map(|_| PingPermit::acquire().unwrap())
+        let mut permits = (0..4)
+            .map(|_| std::sync::Arc::new(PingPermit::acquire().unwrap()))
             .collect::<Vec<_>>();
         assert!(PingPermit::acquire().is_err());
+        // A DNS worker can outlive the caller's timeout. The fourth slot
+        // belongs to the worker until it finishes, even if the caller leaves.
+        let resolver = permits.last().unwrap().clone();
+        drop(permits.pop());
+        assert!(PingPermit::acquire().is_err());
+        drop(resolver);
+        let replacement = PingPermit::acquire().unwrap();
+        assert!(PingPermit::acquire().is_err());
+        drop(replacement);
         drop(permits);
         let permit = PingPermit::acquire().unwrap();
         drop(permit);
