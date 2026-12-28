@@ -1415,6 +1415,10 @@ pub(crate) fn pin_tun_peer(config: &mut Value, template: &RuntimeTemplate, addre
             })
         })
     };
+    let has = |obj: &Value, field: &str| {
+        obj.as_object()
+            .is_some_and(|map| map.keys().any(|name| xray_json_field_matches(name, field)))
+    };
     if let Some(graph) = &template.full_config {
         // A regular Remnawave JSON may wrap the same single transport
         // together with local direct/block actions. Never infer a peer by
@@ -1436,7 +1440,12 @@ pub(crate) fn pin_tun_peer(config: &mut Value, template: &RuntimeTemplate, addre
                         .is_some_and(|items| !items.as_array().is_some_and(Vec::is_empty))
             })
             || rest.iter().any(|entry| {
-                !canonical(entry, &["protocol"])
+                !canonical(entry, &["protocol", "settings", "streamSettings"])
+                    || has(entry, "proxySettings")
+                    || has(&entry["settings"], "redirect")
+                    || entry.get("streamSettings").is_some_and(|ss| {
+                        !canonical(ss, &["sockopt"]) || has(&ss["sockopt"], "dialerProxy")
+                    })
                     || !matches!(
                         entry["protocol"].as_str(),
                         Some("freedom" | "blackhole" | "dns")
@@ -1468,9 +1477,12 @@ pub(crate) fn pin_tun_peer(config: &mut Value, template: &RuntimeTemplate, addre
     };
     if peer["protocol"] != "vless"
         || !matches!(stream["network"].as_str(), None | Some("" | "tcp" | "raw"))
+        // Xray reads method in preference to network and resolves the TLS
+        // sentinel from the connection context, not an explicit SNI.
+        || has(stream,"method")
         || !stream[security]["serverName"]
             .as_str()
-            .is_some_and(|s| !s.trim().is_empty())
+            .is_some_and(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("fromMitm"))
         || host.parse::<std::net::IpAddr>().is_ok()
         || !canonical(
             peer,
@@ -1986,6 +1998,70 @@ mod fragment_compat_tests {
         input.full_config = None;
         input.profile_kind = Some("auto".into());
         check(&input, one);
+    }
+
+    #[test]
+    fn tun_peer_does_not_override_transport_selection_or_a_chained_graph() {
+        let mut input = template(fixture());
+        input.profile_kind = Some("configuration".into());
+        let target = input.outbound["tag"].clone();
+        let mut changed = Vec::new();
+        for (case, stream, tail) in [
+            (
+                "method",
+                json!({"network":"raw","method":"ws","security":"tls","tlsSettings":{"serverName":"front.example"}}),
+                json!({}),
+            ),
+            (
+                "alias",
+                json!({"Method":"ws","security":"tls","tlsSettings":{"serverName":"front.example"}}),
+                json!({}),
+            ),
+            (
+                "dynamic",
+                json!({"network":"tcp","security":"tls","tlsSettings":{"serverName":"fromMITM"}}),
+                json!({}),
+            ),
+            (
+                "proxy",
+                json!(null),
+                json!({"proxySettings":{"tag":target}}),
+            ),
+            (
+                "chain",
+                json!(null),
+                json!({"streamSettings":{"sockopt":{"dialerProxy":target}}}),
+            ),
+            (
+                "chain_alias",
+                json!(null),
+                json!({"StreamSettings":{"sockopt":{"dialerProxy":target}}}),
+            ),
+            (
+                "redirect",
+                json!(null),
+                json!({"settings":{"Redirect":"127.0.0.1:8080"}}),
+            ),
+        ] {
+            input.outbound = fixture()["outbounds"][0].clone();
+            if !stream.is_null() {
+                input.outbound["streamSettings"] = stream;
+            }
+            let mut direct = json!({"protocol":"freedom","tag":"direct"});
+            direct
+                .as_object_mut()
+                .unwrap()
+                .extend(tail.as_object().unwrap().clone());
+            let source = json!({"outbounds":[input.outbound,direct]});
+            input.full_config = Some(source.clone());
+            validate_runtime_template(&input).unwrap();
+            let mut output = source.clone();
+            pin_tun_peer(&mut output, &input, &["9.9.9.9".to_string()]);
+            if output != source {
+                changed.push(case);
+            }
+        }
+        assert_eq!(changed, Vec::<&str>::new());
     }
 
     #[test]
