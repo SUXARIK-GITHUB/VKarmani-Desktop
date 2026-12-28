@@ -3,7 +3,7 @@
 use super::{
     current_physical_binding, same_tun_physical_binding, DefaultRouteSnapshot, TunInterfacePlan,
 };
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::ptr::{null, null_mut};
 use windows_sys::core::GUID;
 use windows_sys::Win32::{
@@ -11,7 +11,12 @@ use windows_sys::Win32::{
     System::Rpc::RPC_C_AUTHN_WINNT,
 };
 
-const LAYER: GUID = FWPM_LAYER_ALE_AUTH_CONNECT_V4;
+fn connect_layer(ip: IpAddr) -> GUID {
+    match ip {
+        IpAddr::V4(_) => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        IpAddr::V6(_) => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+    }
+}
 const SUB: GUID = GUID::from_u128(0x49cbc636_db75_4a75_96c5_c83524278a35);
 const KEYS: u128 = 0x49cbc636_db75_4a75_96c5_c83524278a40;
 const MAX_SERVERS: usize = 8;
@@ -21,7 +26,7 @@ const INVALID: &str = "TUN_DNS_SCOPE_UNCONFIRMED";
 struct Scope {
     index: u32,
     luid: u64,
-    resolvers: Vec<Ipv4Addr>,
+    resolvers: Vec<IpAddr>,
 }
 
 fn scope(
@@ -37,13 +42,18 @@ fn scope(
     }
     let mut resolvers = Vec::new();
     for dns in &route.dns_servers {
-        if let IpAddr::V4(ip) = dns.parse().map_err(|_| INVALID)? {
-            if ip.is_private() && !resolvers.contains(&ip) {
-                if resolvers.len() == MAX_SERVERS {
-                    return Err(INVALID.into());
-                }
-                resolvers.push(ip);
+        let ip: IpAddr = dns.parse().map_err(|_| INVALID)?;
+        // A Windows IPv4-only application can still resolve A and AAAA through
+        // a link-local IPv6 DNS server. Its zone is the physical LUID below.
+        let local_dns = match ip {
+            IpAddr::V4(a) => a.is_private(),
+            IpAddr::V6(a) => a.segments()[0] & 0xffc0 == 0xfe80, // fe80::/10
+        };
+        if local_dns && !resolvers.contains(&ip) {
+            if resolvers.len() == MAX_SERVERS {
+                return Err(INVALID.into());
             }
+            resolvers.push(ip);
         }
     }
     resolvers.sort_unstable();
@@ -58,7 +68,12 @@ fn match_guid(a: GUID, b: GUID) -> bool {
     (a.data1, a.data2, a.data3, a.data4) == (b.data1, b.data2, b.data3, b.data4)
 }
 
-fn rule_conditions(luid: &mut u64, server: Ipv4Addr, udp: bool) -> [FWPM_FILTER_CONDITION0; 4] {
+fn rule_conditions(
+    luid: &mut u64,
+    server: IpAddr,
+    udp: bool,
+    storage: &mut FWP_BYTE_ARRAY16,
+) -> [FWPM_FILTER_CONDITION0; 4] {
     let equal = |field, ty, val| FWPM_FILTER_CONDITION0 {
         fieldKey: field,
         matchType: FWP_MATCH_EQUAL,
@@ -67,19 +82,32 @@ fn rule_conditions(luid: &mut u64, server: Ipv4Addr, udp: bool) -> [FWPM_FILTER_
             Anonymous: val,
         },
     };
+    let remote = match server {
+        IpAddr::V4(ip) => equal(
+            FWPM_CONDITION_IP_REMOTE_ADDRESS,
+            FWP_UINT32,
+            FWP_CONDITION_VALUE0_0 {
+                uint32: u32::from(ip),
+            },
+        ),
+        IpAddr::V6(ip) => {
+            storage.byteArray16 = ip.octets();
+            equal(
+                FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                FWP_BYTE_ARRAY16_TYPE,
+                FWP_CONDITION_VALUE0_0 {
+                    byteArray16: storage,
+                },
+            )
+        }
+    };
     [
         equal(
             FWPM_CONDITION_IP_LOCAL_INTERFACE,
             FWP_UINT64,
             FWP_CONDITION_VALUE0_0 { uint64: luid },
         ),
-        equal(
-            FWPM_CONDITION_IP_REMOTE_ADDRESS,
-            FWP_UINT32,
-            FWP_CONDITION_VALUE0_0 {
-                uint32: u32::from(server),
-            },
-        ),
+        remote,
         equal(
             FWPM_CONDITION_IP_PROTOCOL,
             FWP_UINT8,
@@ -135,7 +163,7 @@ impl Guard {
             active: Scope {
                 index: 7,
                 luid: 0x100000005,
-                resolvers: vec![Ipv4Addr::new(10, 1, 1, 2)],
+                resolvers: vec![IpAddr::from([10, 1, 1, 2])],
             },
             ids: Vec::new(),
         }
@@ -187,17 +215,20 @@ impl Guard {
         for &ip in &active.resolvers {
             for udp in [true, false] {
                 let mut luid = active.luid;
-                let mut fields = rule_conditions(&mut luid, ip, udp);
+                let mut storage = FWP_BYTE_ARRAY16 {
+                    byteArray16: [0; 16],
+                };
+                let mut fields = rule_conditions(&mut luid, ip, udp, &mut storage);
                 let mut filter: FWPM_FILTER0 = unsafe { std::mem::zeroed() };
                 filter.filterKey = GUID::from_u128(KEYS + ids.len() as u128);
                 filter.displayData.name = name.as_mut_ptr();
-                filter.layerKey = LAYER;
+                filter.layerKey = connect_layer(ip);
                 filter.subLayerKey = SUB;
                 filter.action.r#type = FWP_ACTION_BLOCK;
                 filter.filterCondition = fields.as_mut_ptr();
                 filter.numFilterConditions = fields.len() as u32;
                 let mut id = 0;
-                // SAFETY: name, conditions and the u64 LUID live through the synchronous RPC.
+                // SAFETY: name, conditions, IPv6 bytes and LUID live through the synchronous RPC.
                 check(
                     unsafe { FwpmFilterAdd0(engine, &filter, null_mut(), &mut id) },
                     "ADD",
@@ -226,7 +257,7 @@ impl Guard {
             let f = unsafe { raw.as_ref() }.ok_or(INVALID)?;
             let ok = f.filterId == id
                 && match_guid(f.filterKey, GUID::from_u128(KEYS + i as u128))
-                && match_guid(f.layerKey, LAYER)
+                && match_guid(f.layerKey, connect_layer(self.active.resolvers[i / 2]))
                 && match_guid(f.subLayerKey, SUB)
                 && f.flags & (FWPM_FILTER_FLAG_DISABLED | FWPM_FILTER_FLAG_PERSISTENT) == 0
                 && f.action.r#type == FWP_ACTION_BLOCK
@@ -402,7 +433,7 @@ mod tests {
         assert_eq!(p.index, 7);
         assert_eq!(
             p.resolvers,
-            ["10.8.0.5", "172.16.0.1", "192.168.3.4"].map(|v| v.parse::<Ipv4Addr>().unwrap())
+            ["10.8.0.5", "172.16.0.1", "192.168.3.4"].map(|v| v.parse::<IpAddr>().unwrap())
         );
         assert!(confirm(None, VPN, &r).is_err());
         assert!(confirm(None, VPN, &route(&["8.8.8.8"])).is_ok());
@@ -441,10 +472,80 @@ mod tests {
     }
 
     #[test]
+    fn trial_covers_link_local_dns_on_the_physical_nic_even_on_ipv4_only_tun() {
+        let nic = route(&["fe80::a", "10.1.1.2", "fe80::a", "fe80::8", "2001:db8::8"]);
+        let rule = desired(VPN, &nic).unwrap().unwrap();
+        let endpoints: Vec<_> = rule.resolvers.iter().map(ToString::to_string).collect();
+        assert_eq!(endpoints, ["10.1.1.2", "fe80::8", "fe80::a"]);
+        assert_eq!(rule.luid, nic.interface_luid);
+        assert!(desired(VPN, &route(&["fe80::1"])).unwrap().is_some());
+        assert!(desired(None, &nic).unwrap().is_none());
+        let selected = Some(TunInterfacePlan {
+            adapter_dns: false,
+            ipv6_guard: true,
+        });
+        assert!(desired(selected, &nic).unwrap().is_none());
+    }
+
+    #[test]
+    fn outbound_dns_link_local_rule_matches_exact_ipv6_bytes_port_and_luid() {
+        let v6 = "fe80::a5:601:203:f0".parse::<std::net::Ipv6Addr>().unwrap();
+        let server = IpAddr::V6(v6);
+        assert!(match_guid(
+            connect_layer(server),
+            FWPM_LAYER_ALE_AUTH_CONNECT_V6
+        ));
+        for udp in [false, true] {
+            let mut luid = 0x1234_5678_9abc_def0;
+            let mut storage = FWP_BYTE_ARRAY16 {
+                byteArray16: [0; 16],
+            };
+            let fields = rule_conditions(&mut luid, server, udp, &mut storage);
+            for (field, (key, ty)) in fields.iter().zip([
+                (FWPM_CONDITION_IP_LOCAL_INTERFACE, FWP_UINT64),
+                (FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_BYTE_ARRAY16_TYPE),
+                (FWPM_CONDITION_IP_PROTOCOL, FWP_UINT8),
+                (FWPM_CONDITION_IP_REMOTE_PORT, FWP_UINT16),
+            ]) {
+                assert!(match_guid(field.fieldKey, key));
+                assert_eq!(field.matchType, FWP_MATCH_EQUAL);
+                assert_eq!(field.conditionValue.r#type, ty);
+            }
+            // SAFETY: union tags were checked above, both backing values are in scope.
+            unsafe {
+                assert_eq!(
+                    *fields[0].conditionValue.Anonymous.uint64,
+                    0x1234_5678_9abc_def0
+                );
+                assert_eq!(
+                    (*fields[1].conditionValue.Anonymous.byteArray16).byteArray16,
+                    v6.octets()
+                );
+                assert_eq!(
+                    fields[2].conditionValue.Anonymous.uint8,
+                    if udp { 17 } else { 6 }
+                );
+                assert_eq!(fields[3].conditionValue.Anonymous.uint16, 53);
+            }
+        }
+        let mut r = route(&["fe80::1"]);
+        r.dns_servers.extend((1..=8).map(|i| format!("10.0.0.{i}")));
+        assert!(scope(VPN, Some(&r)).is_err());
+    }
+
+    #[test]
     fn outbound_dns_rule_has_no_wildcards() {
         for udp in [false, true] {
             let mut luid = 0x100000005;
-            let fields = rule_conditions(&mut luid, Ipv4Addr::new(192, 168, 2, 1), udp);
+            let mut storage = FWP_BYTE_ARRAY16 {
+                byteArray16: [0; 16],
+            };
+            let ip = IpAddr::from([192, 168, 2, 1]);
+            assert!(match_guid(
+                connect_layer(ip),
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4
+            ));
+            let fields = rule_conditions(&mut luid, ip, udp, &mut storage);
             for (f, (k, ty)) in fields.iter().zip([
                 (FWPM_CONDITION_IP_LOCAL_INTERFACE, FWP_UINT64),
                 (FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_UINT32),
