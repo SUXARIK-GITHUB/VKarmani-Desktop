@@ -309,34 +309,23 @@ pub(crate) fn spawn_xray_runtime_child(
     // capture memory bounded independently of Xray's internal file logger.
     append_bounded_log(log_path, "[XRAY] runtime start")?;
 
-    let integrity = prepare_core_launch(core_path, Some((config_path, expected_config_hash)))?;
+    let mut integrity = prepare_core_launch(core_path, Some((config_path, expected_config_hash)))?;
     let core_path = integrity.core.as_path();
-    let config_path = integrity
-        .config
-        .as_deref()
-        .ok_or("CONFIG_PROVENANCE_MISSING")?;
+    let input = integrity
+        .stdin_config
+        .take()
+        .ok_or("CONFIG_STDIN_MISSING")?;
     let core_working_dir = core_path.parent().ok_or_else(|| {
         "Не удалось определить рабочую папку Xray-core для запуска runtime.".to_string()
     })?;
-    let config_dir = config_path.parent().unwrap_or(core_working_dir);
 
     let mut command = Command::new(core_path);
     command
         .current_dir(core_working_dir)
         .env("XRAY_LOCATION_ASSET", core_working_dir)
-        .env("XRAY_LOCATION_CONFIG", config_dir)
-        .arg("run")
-        .arg("-config")
-        .arg(if integrity.stdin_config.is_some() {
-            Path::new("stdin:")
-        } else {
-            config_path
-        })
-        .stdin(if integrity.stdin_config.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .env("XRAY_LOCATION_CONFIG", core_working_dir)
+        .args(["run", "-config", "stdin:"])
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     hide_child_console(&mut command);
@@ -346,11 +335,10 @@ pub(crate) fn spawn_xray_runtime_child(
         .map_err(|error| format_xray_spawn_error(&error, core_path))?;
     let stdout = child.stdout.take().ok_or("STDOUT_PIPE_MISSING")?;
     let stderr = child.stderr.take().ok_or("STDERR_PIPE_MISSING")?;
-    let input = integrity.stdin_config.clone();
     let mut owned = OwnedXrayProcess::attach(child)?.with_integrity(integrity);
     drain_runtime_log(stdout, log_path.to_path_buf());
     drain_runtime_log(stderr, log_path.to_path_buf());
-    if let Some(result) = write_owned_stdin(&mut owned, input)? {
+    if let Some(result) = write_owned_stdin(&mut owned, Some(input))? {
         result
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "CONFIG_STDIN_DEADLINE")??;
@@ -881,7 +869,7 @@ fn prepare_network_config(
         read_verified_runtime_config(Path::new(&runtime.config_path), &runtime.config_hash)?;
     let config = rebind_tun_config(&original, prior, &fresh)?;
     validate_full_config_graph(&config)?;
-    let bytes = serde_json::to_vec_pretty(&config).map_err(|_| "NETWORK_CONFIG_SERIALIZE")?;
+    let bytes = serde_json::to_vec(&config).map_err(|_| "NETWORK_CONFIG_SERIALIZE")?;
     let path = Path::new(&runtime.config_path)
         .parent()
         .ok_or("NETWORK_CONFIG_PARENT")?
@@ -907,7 +895,7 @@ fn prepare_network_config(
     // Full config is compiled without creating an adapter.
     let projection = config_preflight_projection(&config)?;
     let projection_bytes =
-        serde_json::to_vec_pretty(&projection).map_err(|_| "NETWORK_CONFIG_SERIALIZE")?;
+        serde_json::to_vec(&projection).map_err(|_| "NETWORK_CONFIG_SERIALIZE")?;
     let projection_path = prepared.path.with_extension("preflight.json");
     let projection_parents = lock_runtime_parent_paths(&projection_path)?;
     write_new_runtime_config(&projection_path, &projection_bytes)?;

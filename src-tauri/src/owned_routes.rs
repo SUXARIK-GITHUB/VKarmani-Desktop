@@ -113,6 +113,40 @@ fn validate_owned_interface(
     Ok(())
 }
 
+fn persist_revocation(
+    backend: &mut impl RouteBackend,
+    journal: &RouteJournal,
+) -> Result<(), String> {
+    if backend.save(journal).is_err() && !backend.already_saved(journal) {
+        backend.save(journal).map_err(|error| {
+            format!("ROUTE_OWNER_CHANGED: could not revoke delete permission: {error}")
+        })?;
+    }
+    Ok(())
+}
+
+fn check_delete_owner(
+    backend: &mut impl RouteBackend,
+    journal: &mut RouteJournal,
+    route: &OwnedRoute,
+) -> Result<(), String> {
+    if let Err(error) = backend.check_owner(journal, route, true) {
+        // A proven replacement invalidates every half on this LUID, even
+        // if the old alias or GUID returns. A busy owner or an unavailable
+        // interface is inconclusive. Never overwrite a replaced journal.
+        if error.starts_with("ROUTE_INTERFACE_CHANGED:") && backend.already_saved(journal) {
+            for entry in &mut journal.entries {
+                if entry.route.interface_luid == route.interface_luid {
+                    entry.applied = false;
+                }
+            }
+            persist_revocation(backend, journal)?;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn cleanup_routes(
     backend: &mut impl RouteBackend,
     journal: &mut RouteJournal,
@@ -136,7 +170,7 @@ fn cleanup_routes(
                 continue;
             }
             Some(current) if same_owned_route(&entry.route, &current) && entry.applied => {
-                backend.check_owner(journal, &entry.route, true)?;
+                check_delete_owner(backend, journal, &entry.route)?;
                 // Consume permission durably before Delete. A crash or failed
                 // readback must not allow deleting a newly created identical row.
                 journal.entries[index].applied = false;
@@ -152,7 +186,7 @@ fn cleanup_routes(
                 match backend.read(&entry.route)? {
                     None => (),
                     Some(row) if same_owned_route(&entry.route, &row) => {
-                        backend.check_owner(journal, &entry.route, true)?;
+                        check_delete_owner(backend, journal, &entry.route)?;
                         if let Err(error) = backend.delete(&entry.route) {
                             journal.entries[index].applied = true;
                             backend.save(journal)?;
@@ -176,13 +210,7 @@ fn cleanup_routes(
                 if entry.applied {
                     // Matching again later cannot undo an observed replacement.
                     journal.entries[index].applied = false;
-                    if backend.save(journal).is_err() && !backend.already_saved(journal) {
-                        backend.save(journal).map_err(|error| {
-                            format!(
-                                "ROUTE_OWNER_CHANGED: could not revoke delete permission: {error}"
-                            )
-                        })?;
-                    }
+                    persist_revocation(backend, journal)?;
                 }
                 conflict = Some("ROUTE_OWNER_CHANGED: маршрут изменён или подготовлен без доказанного владения; сохранён для проверки.");
                 continue;
@@ -2472,6 +2500,7 @@ mod tests {
         delete_ack_without_removal: bool,
         fail_save_from: Option<usize>,
         clears: usize,
+        mismatch_on_check: Option<usize>,
     }
     impl RouteBackend for Fake {
         fn check_install(&mut self, _: &RouteJournal, _: &OwnedRoute) -> Result<(), String> {
@@ -2543,6 +2572,25 @@ mod tests {
     }
     #[cfg(windows)]
     impl RouteBackend for DiskFake {
+        fn check_owner(
+            &mut self,
+            _: &RouteJournal,
+            route: &OwnedRoute,
+            _: bool,
+        ) -> Result<(), String> {
+            if let Some(remaining) = self.state.mismatch_on_check.as_mut() {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    self.state.mismatch_on_check = None;
+                    return validate_owned_interface(
+                        route.interface_luid,
+                        route.interface_luid,
+                        "other",
+                    );
+                }
+            }
+            Ok(())
+        }
         fn already_saved(&self, journal: &RouteJournal) -> bool {
             disk_snapshot(self) == *journal
         }
@@ -2968,6 +3016,30 @@ mod tests {
             finish_disk(root, backend, guards);
             assert_eq!(deletes, 0, "the old tuple no longer identifies our route");
             assert_eq!(remaining, vec![original]);
+            assert!(retry.unwrap_err().starts_with("ROUTE_OWNER_CHANGED"));
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn changed_interface_revokes_both_halves_even_if_the_original_identity_returns() {
+        for (check, fail_save) in [(1, false), (2, false), (1, true), (2, true)] {
+            let (root, mut backend, guards) = disk_fixture();
+            let original = [route("0.0.0.0"), route("128.0.0.0")];
+            let mut j = journal();
+            install_routes(&mut backend, &mut j, &original).unwrap();
+            backend.state.mismatch_on_check = Some(check);
+            backend.state.fail_save_on = fail_save.then_some(backend.state.saves + check);
+            let error = cleanup_routes(&mut backend, &mut j).unwrap_err();
+            let mut recovered = disk_snapshot(&backend);
+            let retry = cleanup_routes(&mut backend, &mut recovered);
+            let remaining = std::mem::take(&mut backend.state.routes);
+            let deletes = backend.state.deletes;
+            cleanup_routes(&mut backend, &mut recovered).unwrap();
+            finish_disk(root, backend, guards);
+            assert!(error.starts_with("ROUTE_INTERFACE_CHANGED"));
+            assert_eq!(deletes, 0);
+            assert_eq!(remaining, original);
             assert!(retry.unwrap_err().starts_with("ROUTE_OWNER_CHANGED"));
         }
     }

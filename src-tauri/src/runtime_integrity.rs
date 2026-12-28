@@ -24,20 +24,8 @@ pub(crate) fn compiled_artifact_identity(name: &str) -> Result<(u64, String), St
 }
 pub(crate) struct LaunchIntegrity {
     pub(crate) core: PathBuf,
-    pub(crate) config: Option<PathBuf>,
     _files: Vec<File>,
-    staged_config: bool,
     pub(crate) stdin_config: Option<Vec<u8>>,
-}
-impl Drop for LaunchIntegrity {
-    fn drop(&mut self) {
-        self._files.clear();
-        if self.staged_config {
-            if let Some(path) = &self.config {
-                let _ = fs::remove_file(path);
-            }
-        }
-    }
 }
 
 #[cfg(target_os = "windows")]
@@ -161,13 +149,9 @@ mod windows {
         Ok(file)
     }
     pub(super) fn read_config(path: &Path, hash: &str) -> Result<Value, String> {
-        let _parents = lock_ancestors(path)?;
-        let mut file = verified_file(path, None, hash)?;
-        if file.metadata().map_err(|_| "CONFIG_METADATA")?.len() > 2 * 1024 * 1024 {
-            return Err("CONFIG_TOO_LARGE".into());
-        }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(|_| "CONFIG_READ")?;
+        let _parents = lock_runtime_parent_paths(path)?;
+        let _pin = lock(path, false)?;
+        let bytes = local_config_bytes(path, hash)?;
         serde_json::from_slice(&bytes).map_err(|_| "CONFIG_JSON_INVALID".into())
     }
     #[test]
@@ -177,7 +161,8 @@ mod windows {
         fs::create_dir(&dir).unwrap();
         let path = dir.join("config.json");
         let bytes = br#"{"outbounds":[],"synthetic":true}"#;
-        fs::write(&path, bytes).unwrap();
+        let encrypted = runtime_config_disk_bytes(bytes).unwrap();
+        fs::write(&path, &encrypted).unwrap();
         assert_eq!(
             read_config(&path, &sha256_hex_bytes(bytes)).unwrap()["synthetic"],
             json!(true)
@@ -185,17 +170,22 @@ mod windows {
         assert!(read_config(&path, &"0".repeat(64))
             .unwrap_err()
             .contains("HASH_MISMATCH"));
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-        fs::write(&path, b"not json").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), encrypted);
+        fs::write(&path, bytes).unwrap();
+        assert!(read_config(&path, &sha256_hex_bytes(bytes))
+            .unwrap_err()
+            .contains("DECRYPT_FAILED"));
+        fs::write(&path, runtime_config_disk_bytes(b"not json").unwrap()).unwrap();
         assert!(read_config(&path, &sha256_hex_bytes(b"not json"))
             .unwrap_err()
             .contains("JSON_INVALID"));
         let large = vec![b' '; 2 * 1024 * 1024 + 1];
-        fs::write(&path, &large).unwrap();
+        let oversized = runtime_config_disk_bytes(&large).unwrap();
+        fs::write(&path, &oversized).unwrap();
         assert!(read_config(&path, &sha256_hex_bytes(&large))
             .unwrap_err()
             .contains("TOO_LARGE"));
-        assert_eq!(fs::metadata(&path).unwrap().len(), large.len() as u64);
+        assert_eq!(fs::read(&path).unwrap(), oversized);
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
     }
@@ -446,26 +436,32 @@ mod windows {
             let file = verified_file(&dir.join(name), Some(size), &hash)?;
             resources.push((name, size, hash, file));
         }
-        let mut config_file = if let Some((path, hash)) = config {
-            source_locks.extend(lock_runtime_parent_paths(path)?);
-            Some(verified_file(path, None, hash)?)
+        // Keep the encrypted source and its parent path pinned for the
+        // child's lifetime. Never stage a plaintext config in ProgramData.
+        let mut config_locks = Vec::new();
+        let stdin_config = if let Some((path, hash)) = config {
+            config_locks = lock_runtime_parent_paths(path)?;
+            config_locks.push(lock(path, false)?);
+            // The input graph has a separate 2 MiB limit. VKarmani adds
+            // inbounds, DNS, interface bindings and local routing rules.
+            Some(if local_test_build() {
+                local_config_bytes(path, hash)?
+            } else {
+                runtime_config_bytes(path, hash, 8 * 1024 * 1024)?
+            })
         } else {
             None
         };
         if !is_process_elevated()? {
             source_locks.extend(resources.into_iter().map(|(_, _, _, file)| file));
-            if let Some(file) = config_file {
-                source_locks.push(file);
-            }
+            source_locks.extend(config_locks);
             return Ok(LaunchIntegrity {
                 core: core.to_path_buf(),
-                config: config.map(|(p, _)| p.to_path_buf()),
                 _files: source_locks,
-                staged_config: false,
-                stdin_config: None,
+                stdin_config,
             });
         }
-        // No elevated binary/config execution from a user-writable location.
+        // No elevated binary execution from a user-writable location.
         let base = program_data()?.join(if local_test_build() {
             "VKarmani-Local-Test-Protected-Runtime"
         } else {
@@ -481,53 +477,11 @@ mod windows {
             protected_acl(&target, false)?;
             pinned.push(target);
         }
-        let staged_config = if let Some((_, hash)) = config {
-            let path = package.join(format!(
-                "runtime-{}-{}.json",
-                std::process::id(),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos()
-            ));
-            let mut target = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(|_| "STAGE_CONFIG_CREATE")?;
-            let write_result = std::io::copy(
-                config_file.as_mut().ok_or("STAGE_CONFIG_SOURCE")?,
-                &mut target,
-            )
-            .map_err(|_| "STAGE_CONFIG_COPY")
-            .and_then(|_| target.sync_all().map_err(|_| "STAGE_CONFIG_FLUSH"));
-            drop(target);
-            if let Err(error) = write_result {
-                let _ = fs::remove_file(&path);
-                return Err(error.into());
-            }
-            let verified = verified_file(&path, None, hash).and_then(|file| {
-                protected_acl(&file, false)?;
-                Ok(file)
-            });
-            let target = match verified {
-                Ok(file) => file,
-                Err(error) => {
-                    let _ = fs::remove_file(&path);
-                    return Err(error);
-                }
-            };
-            pinned.push(target);
-            Some(path)
-        } else {
-            None
-        };
+        pinned.extend(config_locks);
         Ok(LaunchIntegrity {
             core: package.join("xray.exe"),
-            config: staged_config,
             _files: pinned,
-            staged_config: config.is_some(),
-            stdin_config: None,
+            stdin_config,
         })
     }
 }
@@ -615,15 +569,6 @@ pub(crate) fn prepare_core_launch(
 ) -> Result<LaunchIntegrity, String> {
     #[cfg(target_os = "windows")]
     {
-        if local_test_build() {
-            if let Some((path, hash)) = config {
-                let plain = local_config_bytes(path, hash)?;
-                let mut integrity = windows::prepare(core, None)?;
-                integrity.config = Some(path.to_path_buf());
-                integrity.stdin_config = Some(plain);
-                return Ok(integrity);
-            }
-        }
         windows::prepare(core, config)
     }
     #[cfg(not(target_os = "windows"))]
@@ -635,10 +580,6 @@ pub(crate) fn prepare_core_launch(
 pub(crate) fn read_verified_runtime_config(path: &Path, hash: &str) -> Result<Value, String> {
     #[cfg(target_os = "windows")]
     {
-        if local_test_build() {
-            let plain = local_config_bytes(path, hash)?;
-            return serde_json::from_slice(&plain).map_err(|_| "LOCAL_CONFIG_JSON_INVALID".into());
-        }
         windows::read_config(path, hash)
     }
     #[cfg(not(target_os = "windows"))]
@@ -695,7 +636,10 @@ mod tests {
             let mut candidate = PreparedRuntimeConfig::write(&path, b"committed").unwrap();
             candidate.commit();
         }
-        assert_eq!(fs::read(&path).unwrap(), b"committed");
+        assert_eq!(
+            local_config_bytes(&path, &sha256_hex_bytes(b"committed")).unwrap(),
+            b"committed"
+        );
         fs::remove_file(&path).unwrap();
         fs::remove_dir(dir).unwrap();
     }
@@ -709,7 +653,10 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"last-good");
         fs::remove_file(&path).unwrap();
         write_new_runtime_config(&path, b"new-native").unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"new-native");
+        assert_eq!(
+            local_config_bytes(&path, &sha256_hex_bytes(b"new-native")).unwrap(),
+            b"new-native"
+        );
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
     }
@@ -742,15 +689,19 @@ mod tests {
             "vkarmani-locked-config-{}.json",
             std::process::id()
         ));
-        fs::write(&path, b"{}").unwrap();
+        let json = br#"{"test":"crash-canary"}"#;
+        write_new_runtime_config(&path, json).unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(!disk.contains("crash-canary"));
         let pin = prepare_core_launch(
             &root.join("xray.exe"),
-            Some((&path, &sha256_hex_bytes(b"{}"))),
+            Some((&path, &sha256_hex_bytes(json))),
         )
         .unwrap();
-        let config = pin.config.clone().unwrap();
-        assert!(OpenOptions::new().write(true).open(&config).is_err());
+        assert_eq!(pin.stdin_config.as_deref(), Some(json.as_slice()));
+        assert!(OpenOptions::new().write(true).open(&path).is_err());
         drop(pin);
+        assert_eq!(fs::read_to_string(&path).unwrap(), disk);
         fs::remove_file(&path).unwrap();
     }
     #[test]
@@ -758,9 +709,12 @@ mod tests {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../resources/core/windows");
         let path =
             std::env::temp_dir().join(format!("vkarmani-integrity-{}.json", std::process::id()));
-        fs::write(&path, b"{}").unwrap();
+        write_new_runtime_config(&path, b"{}").unwrap();
         assert!(
-            prepare_core_launch(&root.join("xray.exe"), Some((&path, &"0".repeat(64)))).is_err()
+            prepare_core_launch(&root.join("xray.exe"), Some((&path, &"0".repeat(64))))
+                .err()
+                .unwrap()
+                .contains("HASH_MISMATCH")
         );
         fs::remove_file(path).unwrap();
     }

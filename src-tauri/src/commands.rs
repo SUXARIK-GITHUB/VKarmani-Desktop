@@ -701,12 +701,12 @@ fn check_xray_config_with_core(
     expected_config_hash: &str,
     compile_only: bool,
 ) -> Result<(), String> {
-    let integrity = prepare_core_launch(core_path, Some((config_path, expected_config_hash)))?;
+    let mut integrity = prepare_core_launch(core_path, Some((config_path, expected_config_hash)))?;
     let core_path = integrity.core.as_path();
-    let config_path = integrity
-        .config
-        .as_deref()
-        .ok_or("CONFIG_PROVENANCE_MISSING")?;
+    let input = integrity
+        .stdin_config
+        .take()
+        .ok_or("CONFIG_STDIN_MISSING")?;
     let core_working_dir = core_path.parent().ok_or_else(|| {
         "Не удалось определить рабочую папку Xray-core для проверки config.".to_string()
     })?;
@@ -715,33 +715,20 @@ fn check_xray_config_with_core(
     command
         .current_dir(core_working_dir)
         .env("XRAY_LOCATION_ASSET", core_working_dir)
-        .env(
-            "XRAY_LOCATION_CONFIG",
-            config_path.parent().unwrap_or(core_working_dir),
-        );
+        .env("XRAY_LOCATION_CONFIG", core_working_dir);
     if compile_only {
         // The pinned core's converter builds the typed config without core.New.
         command.args(["convert", "pb", "-debug", "-type"]);
     } else {
         command.args(["run", "-test", "-config"]);
     }
-    command
-        .arg(if integrity.stdin_config.is_some() {
-            Path::new("stdin:")
-        } else {
-            config_path
-        })
-        .stdin(if integrity.stdin_config.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
+    command.arg("stdin:").stdin(Stdio::piped());
 
     let result = run_command_with_timeout_and_input(
         command,
         Duration::from_secs(8),
         "xray config test",
-        integrity.stdin_config.clone(),
+        Some(input),
     )
     .map(|_| ());
     if compile_only {
@@ -1016,7 +1003,7 @@ fn request_connect_blocking(request: ConnectRequest) -> Result<RuntimeStatus, St
             .map_err(|error| format!("CONNECT_PREFLIGHT: {error}"))?;
     }
 
-    let config_text = serde_json::to_string_pretty(&config)
+    let config_text = serde_json::to_string(&config)
         .map_err(|error| format!("Не удалось сериализовать config: {error}"))?;
     let traffic_inbound_tags = client_traffic_inbound_tags(&config)?;
     let config_hash = sha256_hex_bytes(config_text.as_bytes());
@@ -1031,7 +1018,7 @@ fn request_connect_blocking(request: ConnectRequest) -> Result<RuntimeStatus, St
         // provider/routing/DNS graph without constructing a competing adapter.
         let projection = config_preflight_projection(&config)
             .map_err(|error| format!("CONNECT_PREFLIGHT: {error}"))?;
-        let bytes = serde_json::to_vec_pretty(&projection)
+        let bytes = serde_json::to_vec(&projection)
             .map_err(|_| "CONNECT_PREFLIGHT: CONFIG_SERIALIZE".to_string())?;
         let projection_path = config_path.with_extension("preflight.json");
         let _projection = PreparedRuntimeConfig::write(&projection_path, &bytes)
