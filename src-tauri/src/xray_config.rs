@@ -1406,8 +1406,47 @@ pub(crate) fn default_route_snapshot() -> Result<DefaultRouteSnapshot, String> {
 #[cfg(any(test, target_os = "windows"))]
 pub(crate) fn pin_tun_peer(config: &mut Value, template: &RuntimeTemplate, addresses: &[String]) {
     let [ip] = addresses else { return };
-    if template.full_config.is_some()
-        || template.profile_kind.as_deref() == Some("auto")
+    let canonical = |obj: &Value, fields: &[&str]| {
+        obj.as_object().is_some_and(|map| {
+            map.keys().all(|key| {
+                !fields
+                    .iter()
+                    .any(|field| key != *field && xray_json_field_matches(key, field))
+            })
+        })
+    };
+    if let Some(graph) = &template.full_config {
+        // A regular Remnawave JSON may wrap the same single transport
+        // together with local direct/block actions. Never infer a peer by
+        // position alone or change the address of a balancer or a chain.
+        let Some((first, rest)) = graph["outbounds"].as_array().and_then(|v| v.split_first())
+        else {
+            return;
+        };
+        if first != &template.outbound
+            || !matches!(
+                template.profile_kind.as_deref(),
+                Some("configuration" | "node")
+            )
+            || !canonical(graph, &["outbounds", "routing"])
+            || graph.get("routing").is_some_and(|routing| {
+                !canonical(routing, &["balancers"])
+                    || routing
+                        .get("balancers")
+                        .is_some_and(|items| !items.as_array().is_some_and(Vec::is_empty))
+            })
+            || rest.iter().any(|entry| {
+                !canonical(entry, &["protocol"])
+                    || !matches!(
+                        entry["protocol"].as_str(),
+                        Some("freedom" | "blackhole" | "dns")
+                    )
+            })
+        {
+            return;
+        }
+    }
+    if template.profile_kind.as_deref() == Some("auto")
         || !ip
             .parse::<std::net::Ipv4Addr>()
             .is_ok_and(|v| !is_forbidden_ipv4(v))
@@ -1426,15 +1465,6 @@ pub(crate) fn pin_tun_peer(config: &mut Value, template: &RuntimeTemplate, addre
     };
     let Some(host) = node["address"].as_str() else {
         return;
-    };
-    let canonical = |obj: &Value, fields: &[&str]| {
-        obj.as_object().is_some_and(|map| {
-            map.keys().all(|key| {
-                !fields
-                    .iter()
-                    .any(|field| key != *field && xray_json_field_matches(key, field))
-            })
-        })
     };
     if peer["protocol"] != "vless"
         || !matches!(stream["network"].as_str(), None | Some("" | "tcp" | "raw"))
@@ -1956,6 +1986,53 @@ mod fragment_compat_tests {
         input.full_config = None;
         input.profile_kind = Some("auto".into());
         check(&input, one);
+    }
+
+    #[test]
+    fn tun_peer_bootstraps_the_same_server_in_an_ordinary_full_config() {
+        let mut source = fixture();
+        source["outbounds"].as_array_mut().unwrap().truncate(1);
+        source["outbounds"][0]["settings"]["vnext"][0]["address"] = json!("transport.example");
+        source["outbounds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"protocol":"freedom","tag":"direct","settings":{}}));
+        source["routing"] = json!({"domainStrategy":"IPOnDemand","rules":[{"type":"field","ip":["geoip:private"],"outboundTag":"direct"}]});
+        source["dns"] = json!({"servers":["1.1.1.1"]});
+        source.as_object_mut().unwrap().remove("burstObservatory");
+        let mut input = template(source.clone());
+        input.profile_kind = Some("configuration".into());
+        validate_runtime_template(&input).unwrap();
+        let (mut cfg, _, _) =
+            build_xray_config(&input, "tun", "ipv4", Some("192.0.2.1"), &[], None, None).unwrap();
+        bind_tun_outbounds(&mut cfg, "Ethernet").unwrap();
+        let mut target = cfg.clone();
+        let path = "/outbounds/0/settings/vnext/0/address";
+        assert_eq!(cfg.pointer(path).unwrap(), "transport.example");
+        *target.pointer_mut(path).unwrap() = json!("9.9.9.9");
+        pin_tun_peer(&mut cfg, &input, &["9.9.9.9".to_string()]);
+        assert_eq!(cfg.pointer(path).unwrap(), "9.9.9.9");
+        assert_eq!(cfg, target);
+        assert_eq!(input.full_config.as_ref(), Some(&source));
+        let original = json!({"outbounds":[input.outbound.clone()]});
+        for variant in ["balancer", "alias", "chain", "mismatch"] {
+            let mut cfg = original.clone();
+            let mut graph = source.clone();
+            match variant {
+                "balancer" => {
+                    graph["routing"]["balancers"] = json!([{"tag":"other","selector":["proxy"]}])
+                }
+                "alias" => graph["Routing"] = json!({"Balancers":[{}]}),
+                "chain" => graph["outbounds"][1]["protocol"] = json!("vless"),
+                _ => {
+                    graph["outbounds"][0]["settings"]["vnext"][0]["address"] =
+                        json!("another.example")
+                }
+            }
+            input.full_config = Some(graph);
+            pin_tun_peer(&mut cfg, &input, &["9.9.9.9".to_string()]);
+            assert_eq!(cfg, original, "{variant}");
+        }
     }
 
     #[test]
