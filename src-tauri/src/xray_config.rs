@@ -502,11 +502,34 @@ fn build_from_full_xray_config_template(
             inbound["tag"] = json!(own(&tag));
         }
     }
+    let mut strategies = config
+        .as_object()?
+        .iter()
+        .filter(|(section, _)| xray_json_field_matches(section, "routing"))
+        .filter_map(|(_, value)| value.as_object())
+        .flat_map(|routing| routing.iter())
+        .filter(|(key, _)| xray_json_field_matches(key, "domainStrategy"))
+        .peekable();
+    let has_domain_strategy = strategies.peek().is_some();
+    // With IPOnDemand the first IP matcher can resolve a sniffed Host/SNI
+    // instead of checking the packet destination. Xray loopback preserves
+    // RouteTarget and the source, but skips DNS in the nested routing pass.
+    // Scope that pass to TUN and leave provider and user domain rules intact.
+    let packet_policy = inbounds.iter().any(|item| item["protocol"] == "tun")
+        && strategies.any(|(_, value)| {
+            value
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("IPOnDemand"))
+        });
     for rule in &mut adapter_rules {
         if let Some(tags) = rule.get_mut("inboundTag").and_then(Value::as_array_mut) {
             for tag in tags {
                 if let Some(original) = tag.as_str() {
-                    *tag = json!(own(original));
+                    *tag = json!(own(if packet_policy && original == "tun-in" {
+                        "policy-tun"
+                    } else {
+                        original
+                    }));
                 }
             }
         }
@@ -523,6 +546,19 @@ fn build_from_full_xray_config_template(
                 own(&tag)
             });
         }
+    }
+    if packet_policy {
+        adapter_rules.insert(
+            0,
+            json!({
+                "type": "field", "inboundTag": [own("tun-in")],
+                "outboundTag": own("packet-policy"), "ruleTag": own("enter-policy")
+            }),
+        );
+        outbounds.push(json!({
+            "tag": own("packet-policy"), "protocol": "loopback",
+            "settings": { "inboundTag": own("policy-tun") }
+        }));
     }
     let virtual_tags = [
         own("profile-socks"),
@@ -600,14 +636,6 @@ fn build_from_full_xray_config_template(
     let map = config.as_object_mut()?;
     set_client_owned_xray_field(map, "inbounds", json!(inbounds));
     set_client_owned_xray_field(map, "outbounds", json!(outbounds));
-    let has_domain_strategy = map.iter().any(|(section, value)| {
-        xray_json_field_matches(section, "routing")
-            && value.as_object().is_some_and(|routing| {
-                routing
-                    .keys()
-                    .any(|key| xray_json_field_matches(key, "domainStrategy"))
-            })
-    });
     let routing = map.entry("routing").or_insert(json!({})).as_object_mut()?;
     if !has_domain_strategy {
         routing.insert("domainStrategy".into(), json!(domain_strategy));
@@ -1763,6 +1791,60 @@ mod fragment_compat_tests {
                 .unwrap();
             assert_eq!(tun["sniffing"]["routeOnly"], true);
             assert_eq!(runtime["routing"]["domainStrategy"], "AsIs");
+        }
+    }
+
+    #[test]
+    fn tun_ip_on_demand_checks_packet_policy_before_profile_dns() {
+        for (section, field) in [("routing", "domainStrategy"), ("Routing", "DOMAINSTRATEGY")] {
+            let mut source = fixture();
+            source[section][field] = json!("ipOnDemand");
+            let input = template(source.clone());
+            let exclusions = RoutingExclusionSettingsPayload {
+                enabled: true,
+                domains: vec!["allowed.example".into()],
+                ips: vec!["192.0.2.23".into()],
+                ..Default::default()
+            };
+            for mode in ["tun", "proxy"] {
+                let (runtime, _, _) =
+                    build_xray_config(&input, mode, "ipv4", None, &[], Some(&exclusions), None)
+                        .unwrap();
+                assert_eq!(input.full_config.as_ref(), Some(&source));
+                assert_eq!(runtime[section][field], "ipOnDemand");
+                let rules = runtime["routing"]["rules"].as_array().unwrap();
+                let hops = runtime["outbounds"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|o| o["tag"] == "__vkarmani.packet-policy")
+                    .collect::<Vec<_>>();
+                if mode == "proxy" {
+                    assert!(hops.is_empty());
+                    continue;
+                }
+                assert_eq!(hops.len(), 1);
+                assert_eq!(hops[0]["protocol"], "loopback");
+                let tag = &hops[0]["settings"]["inboundTag"];
+                assert_eq!(tag, "__vkarmani.policy-tun");
+                assert_eq!(rules[0]["inboundTag"], json!(["__vkarmani.tun-in"]));
+                assert_eq!(rules[0]["outboundTag"], hops[0]["tag"]);
+                assert!(rules[0].get("ip").is_none());
+                for name in [
+                    "user-domain-direct",
+                    "user-ip-direct",
+                    "tun-private-direct",
+                    "tun-default-ipv6-guard",
+                    "tun-all-vpn",
+                ] {
+                    let rule = rules.iter().find(|r| r["ruleTag"] == name).unwrap();
+                    assert!(
+                        rule["inboundTag"].as_array().unwrap().contains(tag),
+                        "{name}"
+                    );
+                    assert_ne!(rule["outboundTag"], hops[0]["tag"]);
+                }
+            }
         }
     }
 

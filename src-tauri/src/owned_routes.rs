@@ -1075,7 +1075,7 @@ mod windows {
             interface_row(luid, AF_INET).0 == ERROR_NOT_FOUND
                 && interface_row(luid, AF_INET6).0 == ERROR_NOT_FOUND
         } else {
-            let dns = read_interface_dns(current.index, luid).map_err(|error| {
+            let dns = read_tun_dns(current.index, luid).map_err(|error| {
                 format!(
                     "TUN_INTERFACE_DNS_UNCONFIRMED: {error}; {}",
                     current.details()
@@ -1688,6 +1688,118 @@ mod windows {
         assert!(!ready_address(&row, 0, 42, 99, 32));
     }
 
+    // With no servers configured Windows can report exactly this site-scoped
+    // IPv6 discovery triplet. Keep foreign, mixed or explicitly set lists intact.
+    fn tun_dns_values(rows: &[(IpAddr, u32)], no_override: impl FnOnce() -> bool) -> Vec<String> {
+        let discovery = rows.len() == 3
+            && rows[0].1 != 0
+            && rows.iter().enumerate().all(|(i, &(ip, scope))| {
+                ip == IpAddr::V6(std::net::Ipv6Addr::new(
+                    0xfec0,
+                    0,
+                    0,
+                    0xffff,
+                    0,
+                    0,
+                    0,
+                    i as u16 + 1,
+                )) && scope == rows[0].1
+            });
+        if discovery && no_override() {
+            return Vec::new();
+        }
+        rows.iter().map(|(ip, _)| ip.to_string()).collect()
+    }
+
+    fn tun_dns_unconfigured(luid: u64) -> bool {
+        use windows_sys::Win32::{
+            Foundation::ERROR_FILE_NOT_FOUND, System::Registry::HKEY_LOCAL_MACHINE,
+        };
+        let mut guid = GUID::from_u128(0);
+        if unsafe { ConvertInterfaceLuidToGuid(&NET_LUID_LH { Value: luid }, &mut guid) } != 0 {
+            return false;
+        }
+        let id = canonical_guid(guid_bytes(guid));
+        for service in ["Tcpip", "Tcpip6"] {
+            let path: Vec<u16> = format!(
+                r"SYSTEM\CurrentControlSet\Services\{service}\Parameters\Interfaces\{{{id}}}"
+            )
+            .encode_utf16()
+            .chain([0])
+            .collect();
+            for name in [
+                "NameServer",
+                "ProfileNameServer",
+                "DhcpNameServer",
+                "Dhcpv6DNSServers",
+            ] {
+                let key: Vec<u16> = name.encode_utf16().chain([0]).collect();
+                // One UTF-16 NUL fits. Larger values, binary values, denied reads
+                // and unexpected errors never qualify as an automatic default.
+                let mut value = [0u16];
+                let mut size = 2;
+                let status = unsafe {
+                    RegGetValueW(
+                        HKEY_LOCAL_MACHINE,
+                        path.as_ptr(),
+                        key.as_ptr(),
+                        RRF_RT_REG_SZ,
+                        null_mut(),
+                        value.as_mut_ptr().cast(),
+                        &mut size,
+                    )
+                };
+                if status != ERROR_FILE_NOT_FOUND && !(status == 0 && size == 2 && value[0] == 0) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn read_tun_dns(index: u32, luid: u64) -> Result<Vec<String>, String> {
+        let rows = read_interface_dns(index, luid)?;
+        Ok(tun_dns_values(&rows, || tun_dns_unconfigured(luid)))
+    }
+
+    #[test]
+    fn p038_only_scoped_unconfigured_windows_dns_defaults_are_empty() {
+        let base: Vec<_> = ["fec0:0:0:ffff::1", "fec0:0:0:ffff::2", "fec0:0:0:ffff::3"]
+            .map(|s| (s.parse::<IpAddr>().unwrap(), 1))
+            .to_vec();
+        let selected = TunInterfacePlan {
+            ipv6_guard: true,
+            adapter_dns: false,
+        };
+        let empty = tun_dns_values(&base, || true);
+        assert!(ready_dns(selected, &empty));
+        assert!(!ready_dns(
+            TunInterfacePlan {
+                adapter_dns: true,
+                ..selected
+            },
+            &empty
+        ));
+        assert!(!ready_dns(selected, &tun_dns_values(&base, || false)));
+        let mut mixed = base.clone();
+        mixed.push(("1.1.1.1".parse().unwrap(), 0));
+        let mut swapped = base.clone();
+        swapped.swap(0, 1);
+        let mut zones = base.clone();
+        zones[1].1 = 2;
+        let mut no_site = base.clone();
+        for row in &mut no_site {
+            row.1 = 0;
+        }
+        let mut foreign = base.clone();
+        foreign[2].0 = "fec0:0:0:ffff::4".parse().unwrap();
+        for rows in [mixed, swapped, zones, no_site, foreign, base[..2].to_vec()] {
+            let values = tun_dns_values(&rows, || panic!("not the OS triplet"));
+            assert!(!ready_dns(selected, &values));
+            assert_eq!(values.len(), rows.len());
+        }
+    }
+
     fn ready_dns(interface: TunInterfacePlan, actual: &[String]) -> bool {
         // Selected expects no tunnel DNS servers, including after reuse.
         actual == interface.dns()
@@ -1741,7 +1853,7 @@ mod windows {
                 "TUN_IPV6_GUARD_REQUIRED: live adapter did not confirm disabled IPv6".into(),
             );
         }
-        if !ready_dns(interface, &read_interface_dns(index, luid)?) {
+        if !ready_dns(interface, &read_tun_dns(index, luid)?) {
             return Err(format!("TUN_DNS_UNCONFIRMED: index={index}, LUID={luid}"));
         }
         Ok((index, luid))
