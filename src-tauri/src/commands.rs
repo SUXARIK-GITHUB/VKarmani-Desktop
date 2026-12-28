@@ -2184,23 +2184,18 @@ pub(crate) fn parse_wmic_process_list(raw: &str) -> Vec<RunningAppInfo> {
     raw.lines()
         .skip(1)
         .filter_map(|line| {
-            let parts = line.split(',').map(str::trim).collect::<Vec<_>>();
-            if parts.len() < 4 {
+            let parts = split_csv_line(line);
+            let [_, path, name, pid] = parts.as_slice() else {
                 return None;
-            }
-            let pid = parts.last()?.parse::<u32>().ok()?;
-            let name = parts.get(parts.len().saturating_sub(2))?.trim().to_string();
-            let path = parts[1..parts.len().saturating_sub(2)]
-                .join(",")
-                .trim()
-                .to_string();
-            if name.is_empty() || !name.to_lowercase().ends_with(".exe") {
+            };
+            let pid = pid.parse::<u32>().ok()?;
+            if pid == 0 || !name.to_ascii_lowercase().ends_with(".exe") {
                 return None;
             }
             Some(RunningAppInfo {
                 pid,
-                name,
-                path: if path.is_empty() { None } else { Some(path) },
+                name: name.clone(),
+                path: (!path.is_empty()).then(|| path.clone()),
                 title: None,
             })
         })
@@ -2212,6 +2207,7 @@ pub(crate) fn split_csv_line(line: &str) -> Vec<String> {
     let mut values = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
+    let mut closed = false;
     let mut chars = line.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
@@ -2219,13 +2215,23 @@ pub(crate) fn split_csv_line(line: &str) -> Vec<String> {
                 current.push('"');
                 let _ = chars.next();
             }
-            '"' => quoted = !quoted,
+            '"' if quoted => {
+                quoted = false;
+                closed = true;
+            }
+            '"' if !closed && current.trim().is_empty() => quoted = true,
+            '"' => return Vec::new(),
             ',' if !quoted => {
                 values.push(current.trim().to_string());
                 current.clear();
+                closed = false;
             }
+            _ if closed && !ch.is_whitespace() => return Vec::new(),
             _ => current.push(ch),
         }
+    }
+    if quoted {
+        return Vec::new();
     }
     values.push(current.trim().to_string());
     values
@@ -2238,7 +2244,7 @@ pub(crate) fn parse_tasklist_process_list(raw: &str) -> Vec<RunningAppInfo> {
             let parts = split_csv_line(line);
             let name = parts.first()?.trim().to_string();
             let pid = parts.get(1)?.trim().parse::<u32>().ok()?;
-            if name.is_empty() || !name.to_lowercase().ends_with(".exe") {
+            if pid == 0 || !name.to_ascii_lowercase().ends_with(".exe") {
                 return None;
             }
             Some(RunningAppInfo {
@@ -2271,7 +2277,10 @@ pub(crate) fn parse_powershell_process_list(raw: &str) -> Vec<RunningAppInfo> {
 
     rows.into_iter()
         .filter_map(|item| {
-            let pid = item.get("pid").and_then(Value::as_u64)? as u32;
+            let pid = u32::try_from(item.get("pid")?.as_u64()?).ok()?;
+            if pid == 0 {
+                return None;
+            }
             let name = item
                 .get("name")
                 .and_then(Value::as_str)
@@ -2358,10 +2367,68 @@ pub(crate) fn dedupe_and_limit_running_apps(
     unique
 }
 
+#[cfg(all(test, target_os = "windows"))]
+mod running_app_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_zero_and_wrapped_pids_in_every_inventory() {
+        let ps = r#"[{"pid":0,"name":"Update.exe"},{"pid":4294967297,"name":"Update.exe"},
+                     {"pid":41,"name":"Discord.exe"},{"pid":42,"name":"updater.node"}]"#;
+        let wmic = "Node,ExecutablePath,Name,ProcessId\nA,,Update.exe,0\nA,,Update.exe,4294967297\nA,,Discord.exe,41\nA,,updater.node,42";
+        let tasklist = "Update.exe,0\nUpdate.exe,4294967297\nDiscord.exe,41\nupdater.node,42";
+        for rows in [
+            parse_powershell_process_list(ps),
+            parse_wmic_process_list(wmic),
+            parse_tasklist_process_list(tasklist),
+        ] {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].pid, 41);
+            assert_eq!(rows[0].name, "Discord.exe");
+            assert!(rows[0].path.is_none());
+        }
+    }
+
+    #[test]
+    fn csv_preserves_quoted_names_and_paths_without_guessing_columns() {
+        let csv = r#"Node,ExecutablePath,Name,ProcessId
+PC,"D:\Тест, Team\Мой, клиент.exe","Мой, клиент.exe","15"
+PC,D:\Тест, Team\Update.exe,Update.exe,16
+PC,D:\Тест\Update.exe,Update.exe,"17
+PC,D:\Тест\Update.exe,Update.exe,18"#;
+        let rows = parse_wmic_process_list(csv);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].pid, 15);
+        assert_eq!(rows[0].name, "Мой, клиент.exe");
+        assert_eq!(
+            rows[0].path.as_deref(),
+            Some(r"D:\Тест, Team\Мой, клиент.exe")
+        );
+        assert_eq!(rows[1].pid, 18);
+        let names = parse_tasklist_process_list(r#""Мой, клиент.exe","15","Console""#);
+        assert_eq!(names[0].name, rows[0].name);
+        assert!(names[0].path.is_none());
+    }
+
+    #[test]
+    fn windows_list_keeps_distinct_updaters_and_discards_duplicate_paths() {
+        let apps = parse_powershell_process_list(
+            r#"[
+            {"pid":1,"name":"Update.exe","path":"D:/Первый/Update.exe"},
+            {"pid":2,"name":"Update.exe","path":"d:/первый/update.exe"},
+            {"pid":3,"name":"Update.exe","path":"D:/Второй/Update.exe"},
+            {"pid":4,"name":"Update.exe"}]"#,
+        );
+        let rows = dedupe_and_limit_running_apps(apps, 2);
+        assert_eq!(rows.iter().map(|app| app.pid).collect::<Vec<_>>(), [1, 3]);
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn list_running_apps_blocking() -> Result<Vec<RunningAppInfo>, String> {
     let powershell_script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $currentIdentity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $currentUser = $currentIdentity
 if ($currentIdentity.Contains('\')) { $currentUser = $currentIdentity.Split('\', 2)[1] }
@@ -2383,7 +2450,18 @@ Get-CimInstance Win32_Process | ForEach-Object {
     if ($sameUser -or $sameSession) {
       $path = [string]$_.ExecutablePath
       $title = ''
-      try { $title = [string](Get-Process -Id $_.ProcessId -ErrorAction Stop).MainWindowTitle } catch {}
+      try {
+        $process = Get-Process -Id $_.ProcessId -ErrorAction Stop
+        $title = [string]$process.MainWindowTitle
+        if ($sameSession -and [string]::IsNullOrWhiteSpace($path) -and $process.SessionId -eq $currentSession -and $_.CreationDate -is [datetime]) {
+          # A PID can be reused. CIM reports creation time to microseconds (10 ticks).
+          $ticks = $process.StartTime.ToUniversalTime().Ticks
+          if (($ticks - ($ticks % 10)) -eq $_.CreationDate.ToUniversalTime().Ticks) {
+            $image = $process.Path
+            if (-not $process.HasExited -and [IO.Path]::GetFileName($image) -ieq $name) { $path = $image }
+          }
+        }
+      } catch {}
 
       $key = "$($_.ProcessId)|$name|$path"
       if (-not $seen.ContainsKey($key)) {
@@ -2431,19 +2509,20 @@ $items | Sort-Object @{Expression={ if ([string]::IsNullOrWhiteSpace($_.title)) 
     ]);
     let raw = run_command_with_timeout(wmic, Duration::from_secs(5), "wmic process list");
 
-    let apps = match raw {
-        Ok(value) if value.contains("ExecutablePath") => parse_wmic_process_list(&value),
-        _ => {
-            let mut tasklist = Command::new(system_program("tasklist")?);
-            tasklist.args(["/FO", "CSV", "/NH"]);
-            let fallback = run_command_with_timeout(
-                tasklist,
-                Duration::from_secs(4),
-                "tasklist process list",
-            )?;
-            parse_tasklist_process_list(&fallback)
+    if let Ok(value) = raw {
+        if value.contains("ExecutablePath") {
+            let apps = parse_wmic_process_list(&value);
+            if !apps.is_empty() {
+                return Ok(dedupe_and_limit_running_apps(apps, 200));
+            }
         }
-    };
+    }
+
+    let mut tasklist = Command::new(system_program("tasklist")?);
+    tasklist.args(["/FO", "CSV", "/NH"]);
+    let fallback =
+        run_command_with_timeout(tasklist, Duration::from_secs(4), "tasklist process list")?;
+    let apps = parse_tasklist_process_list(&fallback);
 
     Ok(dedupe_and_limit_running_apps(apps, 200))
 }
