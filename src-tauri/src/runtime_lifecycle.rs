@@ -91,6 +91,10 @@ impl Drop for PendingXray {
                 tun_server_ips: std::mem::take(&mut self.tun_server_ips),
             };
             if stopped {
+                #[cfg(all(windows, feature = "tun-dns-trial"))]
+                if let Err(error) = tun_dns_trial::release(&mut pending.child.dns_guard) {
+                    let _ = append_runtime_event(&self.app, &error);
+                }
                 if let Err(error) = pending.restore_routes(&self.app) {
                     let _ = append_runtime_event(
                         &self.app,
@@ -184,6 +188,8 @@ impl PendingStartStop {
             }
             self.stopped = true;
         }
+        #[cfg(all(windows, feature = "tun-dns-trial"))]
+        tun_dns_trial::release(&mut self.child.dns_guard)?;
         Ok(())
     }
 
@@ -217,6 +223,39 @@ mod pending_start_tests {
             routes_pending: true,
             tun_server_ips: Vec::new(),
         }
+    }
+
+    #[cfg(feature = "tun-dns-trial")]
+    #[test]
+    fn trial_releases_dns_after_an_exact_exit_even_with_routes_pending() {
+        let state = AppState::default();
+        let mut pending = pending_process();
+        pending.child.dns_guard = Some(tun_dns_trial::Guard::inert());
+        assert!(pending.confirm_exit(&state).is_err());
+        assert!(pending.child.dns_guard.is_some());
+        *state.starting_runtime.lock().unwrap() = Some(StartingCore {
+            pid: pending.child.id(),
+            config_hash: String::new(),
+        });
+        pending.confirm_exit(&state).unwrap();
+        assert!(pending.stopped && pending.routes_pending);
+        assert!(pending.child.dns_guard.is_none());
+    }
+
+    #[cfg(feature = "tun-dns-trial")]
+    #[test]
+    fn trial_late_exit_releases_filters_without_consuming_recovery() {
+        let mut pending = pending_process();
+        pending.child.dns_guard = Some(tun_dns_trial::Guard::inert());
+        release_exited_dns(&mut pending.child).unwrap();
+        assert!(pending.child.dns_guard.is_some());
+        // Closing the synthetic job is not itself an exit observation.
+        pending.child.release_integrity();
+        assert!(pending.child.dns_guard.is_some());
+        assert!(terminate_child_with_timeout(&mut pending.child, Duration::from_secs(2)).is_some());
+        release_exited_dns(&mut pending.child).unwrap();
+        assert!(pending.child.dns_guard.is_none());
+        assert!(pending.routes_pending);
     }
 
     #[test]
@@ -304,7 +343,7 @@ pub(crate) fn spawn_xray_runtime_child(
     config_path: &Path,
     log_path: &Path,
     expected_config_hash: &str,
-) -> Result<OwnedXrayProcess, String> {
+) -> Result<(OwnedXrayProcess, Vec<u8>), String> {
     // Validate the sink before starting a child. Pipe draining keeps disk and
     // capture memory bounded independently of Xray's internal file logger.
     append_bounded_log(log_path, "[XRAY] runtime start")?;
@@ -335,15 +374,24 @@ pub(crate) fn spawn_xray_runtime_child(
         .map_err(|error| format_xray_spawn_error(&error, core_path))?;
     let stdout = child.stdout.take().ok_or("STDOUT_PIPE_MISSING")?;
     let stderr = child.stderr.take().ok_or("STDERR_PIPE_MISSING")?;
-    let mut owned = OwnedXrayProcess::attach(child)?.with_integrity(integrity);
+    let owned = OwnedXrayProcess::attach(child)?.with_integrity(integrity);
     drain_runtime_log(stdout, log_path.to_path_buf());
     drain_runtime_log(stderr, log_path.to_path_buf());
-    if let Some(result) = write_owned_stdin(&mut owned, Some(input))? {
+    Ok((owned, input))
+}
+
+// Both launch paths must have registered their rollback owner before stdin
+// can activate the core. On a timeout the child and DNS guard stay together.
+pub(crate) fn send_runtime_config(
+    owned: &mut OwnedXrayProcess,
+    input: Vec<u8>,
+) -> Result<(), String> {
+    if let Some(result) = write_owned_stdin(owned, Some(input))? {
         result
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "CONFIG_STDIN_DEADLINE")??;
     }
-    Ok(owned)
+    Ok(())
 }
 
 fn controlled_restart_delay(attempt: u8) -> Duration {
@@ -441,6 +489,11 @@ pub(crate) fn stop_existing_runtime(
                 *guard = Some(runtime);
             }
             return Err("PROCESS_STOP_UNCONFIRMED: child termination was not confirmed.".into());
+        }
+
+        #[cfg(all(windows, feature = "tun-dns-trial"))]
+        if let Err(error) = tun_dns_trial::release(&mut runtime.child.dns_guard) {
+            cleanup_errors.push(error);
         }
 
         if runtime.network_mode == "tun" {
@@ -974,11 +1027,16 @@ fn try_self_restart_xray_runtime(
             Ok(value) => value,
             Err(error) => return Err(Box::new((runtime, error))),
         };
-        if !runtime
+        if runtime
             .physical_binding
             .as_ref()
             .is_some_and(|active| same_tun_physical_binding(active, &fresh))
         {
+            #[cfg(all(windows, feature = "tun-dns-trial"))]
+            {
+                runtime.physical_binding = Some(fresh);
+            }
+        } else {
             prepared_network = match prepare_network_config(&runtime, fresh) {
                 Ok(value) => Some(value),
                 Err(error) => return Err(Box::new((runtime, error))),
@@ -1082,7 +1140,11 @@ fn try_self_restart_xray_runtime(
         Ok(guard) => guard,
         Err(error) => return Err(Box::new((runtime, error))),
     };
-    let mut child =
+    #[cfg(all(windows, feature = "tun-dns-trial"))]
+    if let Err(error) = check_current_operation(state) {
+        return Err(Box::new((runtime, error)));
+    }
+    let (mut child, input) =
         match spawn_xray_runtime_child(&core_path, &config_path, &log_path, &runtime.config_hash) {
             Ok(child) => child,
             Err(error) => return Err(Box::new((runtime, error))),
@@ -1108,6 +1170,12 @@ fn try_self_restart_xray_runtime(
             );
         }
     };
+    if let Err(error) =
+        check_current_operation(state).and_then(|_| send_runtime_config(&mut child, input))
+    {
+        abort_restart(child);
+        return Err(Box::new((runtime, error)));
+    }
     if let Err(error) = wait_for_restarted_xray_ready(
         app,
         state,
@@ -1370,21 +1438,65 @@ fn sync_physical_network(app: &AppHandle, state: &tauri::State<AppState>) {
     let Ok(serialization) = state.operation_lock.try_lock() else {
         return;
     };
-    let (epoch, active) = {
+    let (epoch, active, may_restart) = {
         let Ok(runtime) = state.runtime.lock() else {
             return;
         };
         let Some(runtime) = runtime.as_ref().filter(|runtime| {
-            runtime.network_mode == "tun" && runtime.self_restart_count < MAX_XRAY_SELF_RESTARTS
+            runtime.network_mode == "tun"
+                && (runtime.self_restart_count < MAX_XRAY_SELF_RESTARTS
+                    || (cfg!(all(windows, feature = "tun-dns-trial"))
+                        && runtime.tun_interface_plan.is_some_and(|p| p.adapter_dns)))
         }) else {
             return;
         };
         let Some(active) = runtime.physical_binding.clone() else {
             return;
         };
-        (runtime.telemetry_epoch, active)
+        (
+            runtime.telemetry_epoch,
+            active,
+            runtime.self_restart_count < MAX_XRAY_SELF_RESTARTS,
+        )
     };
     let observed = current_physical_binding().ok();
+    // The path can remain identical across DHCP DNS changes. Do not restart
+    // healthy sockets or apply the ordinary physical recovery retry budget.
+    #[cfg(all(windows, feature = "tun-dns-trial"))]
+    if let Some(fresh) = observed
+        .as_ref()
+        .filter(|r| same_tun_physical_binding(&active, r) && active.dns_servers != r.dns_servers)
+    {
+        let result = {
+            let Ok(mut slot) = state.runtime.lock() else {
+                return;
+            };
+            let Some(rt) = slot.as_mut().filter(|r| r.telemetry_epoch == epoch) else {
+                return;
+            };
+            let changed =
+                tun_dns_trial::refresh(&mut rt.child.dns_guard, rt.tun_interface_plan, fresh);
+            if changed.is_ok() {
+                rt.physical_binding = Some(fresh.clone());
+            }
+            changed
+        };
+        if let Err(error) = result {
+            let _ = append_runtime_event(app, &format!("TUN_DNS_POLICY_CHANGED: {error}"));
+            if let Err(cause) = stop_existing_runtime(app, state, true) {
+                let _ = append_runtime_event(app, &format!("TUN_DNS_RECOVERY: {cause}"));
+            }
+            if state.runtime.lock().is_ok_and(|s| s.is_none()) {
+                let _ = app.emit("vkarmani://native-disconnect", "stopped");
+                refresh_tray_menu(app);
+            }
+            return;
+        }
+    }
+    if !may_restart {
+        return;
+    }
+
     #[cfg(target_os = "windows")]
     let tick = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
     #[cfg(not(target_os = "windows"))]
@@ -1482,6 +1594,42 @@ fn sync_physical_network(app: &AppHandle, state: &tauri::State<AppState>) {
     }
 }
 
+#[cfg(all(windows, feature = "tun-dns-trial"))]
+fn release_exited_dns(child: &mut OwnedXrayProcess) -> Result<(), String> {
+    if child.dns_guard.is_some() && matches!(child.try_wait(), Ok(Some(_))) {
+        tun_dns_trial::release(&mut child.dns_guard)?;
+    }
+    Ok(())
+}
+
+// The normal liveness path must not resurrect a stopping child. Inspect only
+// the retained handle and leave any pending route or journal recovery intact.
+#[cfg(all(windows, feature = "tun-dns-trial"))]
+fn reap_stopped_dns(app: &AppHandle, state: &AppState) {
+    let Ok(_serialization) = state.operation_lock.try_lock() else {
+        return;
+    };
+    let stopped = state
+        .stop_requested
+        .load(std::sync::atomic::Ordering::Acquire);
+    let mut result = Ok(());
+    if let Ok(mut slot) = state.pending_start_stop.try_lock() {
+        if let Some(item) = slot.as_mut() {
+            result = release_exited_dns(&mut item.child);
+        }
+    }
+    if stopped {
+        if let Ok(mut slot) = state.runtime.try_lock() {
+            if let Some(item) = slot.as_mut() {
+                result = result.and(release_exited_dns(&mut item.child));
+            }
+        }
+    }
+    if let Err(error) = result {
+        let _ = append_runtime_event(app, &error);
+    }
+}
+
 pub(crate) fn start_runtime_watchdog(app: AppHandle) {
     std::thread::spawn(move || {
         let mut last_orphan_sweep = Instant::now();
@@ -1489,6 +1637,8 @@ pub(crate) fn start_runtime_watchdog(app: AppHandle) {
         loop {
             std::thread::sleep(Duration::from_secs(2));
             let state = app.state::<AppState>();
+            #[cfg(all(windows, feature = "tun-dns-trial"))]
+            reap_stopped_dns(&app, &state);
             sync_runtime_liveness(&app, &state);
             network_tick = network_tick.wrapping_add(1);
             if network_tick % 2 == 0 {

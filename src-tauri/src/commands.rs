@@ -1234,13 +1234,16 @@ fn request_connect_blocking(request: ConnectRequest) -> Result<RuntimeStatus, St
     _operation_guard.check()?;
     #[cfg(all(windows, feature = "tun-dns-trial"))]
     let dns_guard = tun_dns_trial::arm(tun_interface_plan, physical_route.as_ref(), None)?;
-    let child = match spawn_xray_runtime_child(&core_path, &config_path, &log_path, &config_hash) {
-        Ok(child) => child,
-        Err(error) => {
-            remove_startup_runtime_config(&app, &config_path, "xray_spawn_failed");
-            return Err(error);
-        }
-    };
+    #[cfg(all(windows, feature = "tun-dns-trial"))]
+    _operation_guard.check()?;
+    let (child, input) =
+        match spawn_xray_runtime_child(&core_path, &config_path, &log_path, &config_hash) {
+            Ok(child) => child,
+            Err(error) => {
+                remove_startup_runtime_config(&app, &config_path, "xray_spawn_failed");
+                return Err(error);
+            }
+        };
     let mut child = PendingXray::new(
         child,
         app.clone(),
@@ -1260,6 +1263,8 @@ fn request_connect_blocking(request: ConnectRequest) -> Result<RuntimeStatus, St
         },
     );
 
+    _operation_guard.check()?;
+    send_runtime_config(&mut child, input)?;
     if let Err(error) = wait_for_xray_runtime_ready(
         &app,
         &state,

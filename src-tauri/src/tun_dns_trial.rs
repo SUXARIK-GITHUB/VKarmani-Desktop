@@ -116,6 +116,9 @@ pub(crate) struct Guard {
 unsafe impl Send for Guard {}
 impl Drop for Guard {
     fn drop(&mut self) {
+        if self.engine.is_null() {
+            return;
+        }
         // A dynamic close also aborts any unfinished transaction.
         unsafe {
             FwpmEngineClose0(self.engine);
@@ -124,6 +127,20 @@ impl Drop for Guard {
 }
 
 impl Guard {
+    #[cfg(test)]
+    pub(crate) fn inert() -> Self {
+        // No real engine, rules, or network activity in unit tests.
+        Self {
+            engine: null_mut(),
+            active: Scope {
+                index: 7,
+                luid: 0x100000005,
+                resolvers: vec![Ipv4Addr::new(10, 1, 1, 2)],
+            },
+            ids: Vec::new(),
+        }
+    }
+
     fn open(active: Scope) -> Result<Self, String> {
         // SAFETY: all-zero defaults are documented for unused WFP fields.
         let mut session: FWPM_SESSION0 = unsafe { std::mem::zeroed() };
@@ -160,12 +177,19 @@ impl Guard {
             unsafe { FwpmSubLayerAdd0(self.engine, &sub, null_mut()) },
             "SUBLAYER",
         )?;
-        for &ip in &self.active.resolvers {
+        self.ids = Self::rules(self.engine, &self.active)?;
+        Ok(())
+    }
+
+    fn rules(engine: HANDLE, active: &Scope) -> Result<Vec<u64>, String> {
+        let mut name: Vec<u16> = "VKarmani DNS trial\0".encode_utf16().collect();
+        let mut ids = Vec::new();
+        for &ip in &active.resolvers {
             for udp in [true, false] {
-                let mut luid = self.active.luid;
+                let mut luid = active.luid;
                 let mut fields = rule_conditions(&mut luid, ip, udp);
                 let mut filter: FWPM_FILTER0 = unsafe { std::mem::zeroed() };
-                filter.filterKey = GUID::from_u128(KEYS + self.ids.len() as u128);
+                filter.filterKey = GUID::from_u128(KEYS + ids.len() as u128);
                 filter.displayData.name = name.as_mut_ptr();
                 filter.layerKey = LAYER;
                 filter.subLayerKey = SUB;
@@ -175,16 +199,16 @@ impl Guard {
                 let mut id = 0;
                 // SAFETY: name, conditions and the u64 LUID live through the synchronous RPC.
                 check(
-                    unsafe { FwpmFilterAdd0(self.engine, &filter, null_mut(), &mut id) },
+                    unsafe { FwpmFilterAdd0(engine, &filter, null_mut(), &mut id) },
                     "ADD",
                 )?;
-                if id == 0 || self.ids.contains(&id) {
+                if id == 0 || ids.contains(&id) {
                     return Err(INVALID.into());
                 }
-                self.ids.push(id);
+                ids.push(id);
             }
         }
-        Ok(())
+        Ok(ids)
     }
 
     fn verify(&self) -> Result<(), String> {
@@ -218,10 +242,80 @@ impl Guard {
     }
 }
 
+// The return path cannot report success on a failed normal close. Never retry
+// a raw RPC handle after closing it. Drop covers cancellation and partial opens.
+pub(crate) fn release(slot: &mut Option<Guard>) -> Result<(), String> {
+    if let Some(mut guard) = slot.take() {
+        let handle = std::mem::replace(&mut guard.engine, null_mut());
+        if !handle.is_null() {
+            check(unsafe { FwpmEngineClose0(handle) }, "CLOSE")?;
+        }
+    }
+    Ok(())
+}
+
+fn desired(
+    plan: Option<TunInterfacePlan>,
+    route: &DefaultRouteSnapshot,
+) -> Result<Option<Scope>, String> {
+    Ok(scope(plan, Some(route))?.filter(|s| !s.resolvers.is_empty()))
+}
+
+// Only a changed DNS list on the same physical path gets here. An unrelated
+// policy, a new link, or a stale adapter must never reuse the current filters.
+pub(crate) fn refresh(
+    slot: &mut Option<Guard>,
+    plan: Option<TunInterfacePlan>,
+    snapshot: &DefaultRouteSnapshot,
+) -> Result<(), String> {
+    let Some(wanted) = desired(plan, snapshot)? else {
+        return release(slot);
+    };
+    if let Some(guard) = slot {
+        if guard.active == wanted {
+            return Ok(());
+        }
+        if (guard.active.index, guard.active.luid) != (wanted.index, wanted.luid) {
+            return Err(INVALID.into());
+        }
+        // Retarget only this dynamic session's rules in a single transaction.
+        guard.verify()?;
+        check(unsafe { FwpmTransactionBegin0(guard.engine, 0) }, "BEGIN")?;
+        let replace = || {
+            for id in &guard.ids {
+                check(
+                    unsafe { FwpmFilterDeleteById0(guard.engine, *id) },
+                    "REMOVE",
+                )?;
+            }
+            let ids = Guard::rules(guard.engine, &wanted)?;
+            check(unsafe { FwpmTransactionCommit0(guard.engine) }, "COMMIT")?;
+            Ok::<_, String>(ids)
+        };
+        match replace() {
+            Ok(ids) => {
+                guard.active = wanted;
+                guard.ids = ids;
+                guard.verify()
+            }
+            Err(error) => {
+                // Even if abort fails, a subsequent dynamic close ends the transaction.
+                unsafe {
+                    FwpmTransactionAbort0(guard.engine);
+                }
+                Err(error)
+            }
+        }
+    } else {
+        *slot = Some(Guard::open(wanted)?);
+        Ok(())
+    }
+}
+
 pub(crate) fn arm(
     plan: Option<TunInterfacePlan>,
     expected: Option<&DefaultRouteSnapshot>,
-    previous: Option<Guard>,
+    mut previous: Option<Guard>,
 ) -> Result<Option<Guard>, String> {
     let Some(wanted) = scope(plan, expected)? else {
         return Ok(None);
@@ -232,14 +326,13 @@ pub(crate) fn arm(
     {
         return Err(INVALID.into());
     }
-    if let Some(guard) = previous {
+    if let Some(guard) = previous.as_ref() {
         if guard.active == wanted {
             guard.verify()?;
-            return Ok(Some(guard));
+            return Ok(previous);
         }
-        // Replacement follows confirmed old child exit and route retirement.
-        // Release only this session before installing a changed scope.
     }
+    release(&mut previous)?;
     if wanted.resolvers.is_empty() {
         return Ok(None);
     }
@@ -251,7 +344,7 @@ pub(crate) fn confirm(
     plan: Option<TunInterfacePlan>,
     now: &DefaultRouteSnapshot,
 ) -> Result<(), String> {
-    let desired = scope(plan, Some(now))?.filter(|s| !s.resolvers.is_empty());
+    let desired = desired(plan, now)?;
     if guard.map(|g| &g.active) != desired.as_ref() {
         return Err(INVALID.into());
     }
@@ -327,6 +420,26 @@ mod tests {
         r.dns_servers.pop();
         assert_eq!(scope(VPN, Some(&r)).unwrap().unwrap().resolvers.len(), 8);
     }
+    #[test]
+    fn trial_refresh_compares_dns_independently_of_the_physical_path() {
+        let a = route(&["10.1.1.2", "10.1.1.2", "8.8.8.8"]);
+        let b = route(&["10.1.1.3"]);
+        assert!(same_tun_physical_binding(&a, &b));
+        assert_ne!(desired(VPN, &a).unwrap(), desired(VPN, &b).unwrap());
+        let mut slot = Some(Guard::inert());
+        refresh(&mut slot, VPN, &a).unwrap();
+        assert!(slot.is_some());
+        // Losing the sole private resolver releases the guard, even when the
+        // physical binding itself is unchanged.
+        refresh(&mut slot, VPN, &route(&["8.8.8.8"])).unwrap();
+        assert!(slot.is_none());
+        let mut slot = Some(Guard::inert());
+        let mut moved = route(&["10.1.1.3"]);
+        moved.interface_luid += 1;
+        assert!(refresh(&mut slot, VPN, &moved).is_err());
+        assert_eq!(slot.unwrap().active, desired(VPN, &a).unwrap().unwrap());
+    }
+
     #[test]
     fn outbound_dns_rule_has_no_wildcards() {
         for udp in [false, true] {
