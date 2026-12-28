@@ -6,6 +6,7 @@ rust-version = "1.77.2"
 
 [features]
 proxy-recovery-trial = []
+tun-dns-trial = ["windows-sys/Win32_NetworkManagement_WindowsFilteringPlatform", "windows-sys/Win32_System_Rpc"]
 
 [lib]
 name = "vkarmani_desktop_lib"

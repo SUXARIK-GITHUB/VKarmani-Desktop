@@ -1232,6 +1232,8 @@ fn request_connect_blocking(request: ConnectRequest) -> Result<RuntimeStatus, St
         None
     };
     _operation_guard.check()?;
+    #[cfg(all(windows, feature = "tun-dns-trial"))]
+    let dns_guard = tun_dns_trial::arm(tun_interface_plan, physical_route.as_ref(), None)?;
     let child = match spawn_xray_runtime_child(&core_path, &config_path, &log_path, &config_hash) {
         Ok(child) => child,
         Err(error) => {
@@ -1245,6 +1247,10 @@ fn request_connect_blocking(request: ConnectRequest) -> Result<RuntimeStatus, St
         normalized_network_mode.clone(),
         outbound_ips.clone(),
     );
+    #[cfg(all(windows, feature = "tun-dns-trial"))]
+    {
+        child.dns_guard = dns_guard;
+    }
     let child_pid = child.id();
     remember_starting_runtime(
         &state,
@@ -1287,7 +1293,10 @@ fn request_connect_blocking(request: ConnectRequest) -> Result<RuntimeStatus, St
         confirm_tun_routes_ready(&app, interface, &adapter)?;
         // Xray v26.10.31 can keep its listeners alive while rejecting dials
         // bound to a physical interface that changed after preflight.
-        confirm_tun_physical_binding(physical_route.as_ref(), current_physical_binding())?;
+        let observed = current_physical_binding()?;
+        #[cfg(all(windows, feature = "tun-dns-trial"))]
+        tun_dns_trial::confirm(child.dns_guard.as_ref(), tun_interface_plan, &observed)?;
+        confirm_tun_physical_binding(physical_route.as_ref(), Ok(observed))?;
         let _ = append_runtime_event(
             &app,
             "TUN routes confirmed; per-process TCP/UDP egress not measured.",

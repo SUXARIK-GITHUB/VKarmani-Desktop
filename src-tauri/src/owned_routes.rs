@@ -2478,10 +2478,14 @@ pub(crate) fn reconfirm_tun_runtime(
             .ok_or("TUN_INTERFACE_PLAN_MISSING")?;
         let adapter = windows::published_adapter(app, &runtime.child)?;
         confirm_tun_routes_ready(app, interface, &adapter)?;
-        confirm_tun_physical_binding(
-            runtime.physical_binding.as_ref(),
-            current_physical_binding(),
+        let observed = current_physical_binding()?;
+        #[cfg(all(windows, feature = "tun-dns-trial"))]
+        tun_dns_trial::confirm(
+            runtime.child.dns_guard.as_ref(),
+            runtime.tun_interface_plan,
+            &observed,
         )?;
+        confirm_tun_physical_binding(runtime.physical_binding.as_ref(), Ok(observed))?;
         if !runtime_listeners_ready(&mut runtime.child)? {
             return Err("XRAY_CONNECT_LISTENERS_LOST".into());
         }

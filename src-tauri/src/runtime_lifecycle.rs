@@ -1073,12 +1073,25 @@ fn try_self_restart_xray_runtime(
     if let Err(error) = check_current_operation(state) {
         return Err(Box::new((runtime, error)));
     }
+    #[cfg(all(windows, feature = "tun-dns-trial"))]
+    let dns_guard = match tun_dns_trial::arm(
+        runtime.tun_interface_plan,
+        runtime.physical_binding.as_ref(),
+        runtime.child.dns_guard.take(),
+    ) {
+        Ok(guard) => guard,
+        Err(error) => return Err(Box::new((runtime, error))),
+    };
     let mut child =
         match spawn_xray_runtime_child(&core_path, &config_path, &log_path, &runtime.config_hash) {
             Ok(child) => child,
             Err(error) => return Err(Box::new((runtime, error))),
         };
 
+    #[cfg(all(windows, feature = "tun-dns-trial"))]
+    {
+        child.dns_guard = dns_guard;
+    }
     let abort_restart = |mut replacement: OwnedXrayProcess| {
         if terminate_child_with_timeout(&mut replacement, Duration::from_secs(3)).is_none()
             && runtime.network_mode == "tun"
@@ -1150,10 +1163,16 @@ fn try_self_restart_xray_runtime(
         return Err(Box::new((runtime, error)));
     }
     if runtime.network_mode == "tun" {
-        if let Err(error) = confirm_tun_physical_binding(
-            runtime.physical_binding.as_ref(),
-            current_physical_binding(),
-        ) {
+        let confirmed = current_physical_binding().and_then(|observed| {
+            #[cfg(all(windows, feature = "tun-dns-trial"))]
+            tun_dns_trial::confirm(
+                child.dns_guard.as_ref(),
+                runtime.tun_interface_plan,
+                &observed,
+            )?;
+            confirm_tun_physical_binding(runtime.physical_binding.as_ref(), Ok(observed))
+        });
+        if let Err(error) = confirmed {
             abort_restart(child);
             return Err(Box::new((
                 runtime,
