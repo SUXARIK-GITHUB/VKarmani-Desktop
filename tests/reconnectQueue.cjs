@@ -141,7 +141,21 @@ function setup(test) {
   api = script.runInNewContext(b, { codeGeneration: { strings: false, wasm: false } });
   return async () => {
     event('initial');
-    if (test.unmanaged) {
+    if (test.reconnectOnIdle) {
+      let release;
+      const slowIp = new Promise(resolve => { release = resolve; });
+      b.refreshPrimaryExternalIp = () => slowIp;
+      const disconnect = api.handleConnectionToggle();
+      // One real UI turn after stop, while the public IP lookup is still pending.
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(state.current, 'idle');
+      const connect = api.handleConnectionToggle();
+      await new Promise(resolve => setImmediate(resolve));
+      event('before-ip', { dispatched: calls.length });
+      release();
+      await Promise.all([disconnect, connect]);
+    }
+    else if (test.unmanaged) {
       lock.current = true;
       state.current = 'connecting';
       await api.handleSelectServer('B');

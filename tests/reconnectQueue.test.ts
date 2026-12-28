@@ -7,6 +7,12 @@ const occupied = 'Локальные порты VKarmani уже заняты: 12
 const busy = 'Runtime уже выполняет другое действие (connect). Повторите позже.';
 const preserved = { ...active, runtimeRevision: 15, xrayPid: 77, runtimeId: 'other' };
 
+it.each(['tun', 'proxy'])('honors one immediate Connect after %s disconnect with a slow IP lookup', async from => {
+  const result = await run({ from, reconnectOnIdle: true });
+  expect(result.trace).toContainEqual(expect.objectContaining({ what: 'before-ip', dispatched: 1 }));
+  expect(result).toMatchObject({ calls: [`A-${from}`], stops: 1, state: 'connected', actualMode: from, pid: 42 });
+});
+
 describe('Latest explicit intent during an in-flight switch', () => {
   it('applies the original mode when explicitly reselected during a switch', async () => {
     const result = await run({ at: 'connect1', action: 'proxy' });

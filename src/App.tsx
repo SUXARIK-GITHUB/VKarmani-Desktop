@@ -2590,14 +2590,19 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
           setConnectionStateSafe('disconnecting');
           await sleep(30);
           await remnawaveClient.disconnect({ useSystemProxy: proxyStatusRef.current.enabled || shouldUseSystemProxy(currentMode, currentSettings.useSystemProxy) });
+          if (!isConnectionAttemptCurrent(attemptId)) return;
           setVpnExternalIp('—');
           setSessionDuration(0);
           setConnectivityProbe(null);
           setConnectedServerId('');
           connectedServerIdRef.current = '';
-          setConnectionStateSafe('idle');
+          lastRuntimeTunnelActive.current = false;
+          lostRuntimePollCount.current = 0;
           await refreshDiagnosticsAndRuntime();
-          await refreshPrimaryExternalIp();
+          if (!isConnectionAttemptCurrent(attemptId)) return;
+          // Publish Connect and release the action lock in the same turn.
+          setConnectionStateSafe('idle');
+          void refreshPrimaryExternalIp();
           pushToast(tr(language, 'VPN отключён.', 'VPN disconnected.'), 'info');
           void writeNativeRoutingLog('VPN отключён.', `${targetServer.country}, ${targetServer.city}`);
           return;
