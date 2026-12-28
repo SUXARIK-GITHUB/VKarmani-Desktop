@@ -1001,6 +1001,9 @@ fn request_connect_blocking(request: ConnectRequest) -> Result<RuntimeStatus, St
         tun_interface_plan = Some(interface);
         bind_tun_outbounds(&mut config, &route.interface_alias)
             .map_err(|error| format!("CONNECT_PREFLIGHT: {error}"))?;
+        if split_tunnel_plan.default_vpn {
+            pin_tun_peer(&mut config, &runtime_template, &outbound_ips);
+        }
     }
 
     let config_text = serde_json::to_string(&config)

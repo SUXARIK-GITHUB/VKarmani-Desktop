@@ -1399,6 +1399,83 @@ pub(crate) fn default_route_snapshot() -> Result<DefaultRouteSnapshot, String> {
     read_physical_binding()
 }
 
+// Windows Xray flushes the DNS cache when applying adapter DNS. Resolving
+// the VPN peer again through that adapter can wait on the tunnel being built.
+// Only replace a simple RAW VLESS dial target in this connection's runtime.
+// The authenticated name, the subscription and all other DNS remain unchanged.
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) fn pin_tun_peer(config: &mut Value, template: &RuntimeTemplate, addresses: &[String]) {
+    let [ip] = addresses else { return };
+    if template.full_config.is_some()
+        || template.profile_kind.as_deref() == Some("auto")
+        || !ip
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|v| !is_forbidden_ipv4(v))
+    {
+        return;
+    }
+    let peer = &template.outbound;
+    let stream = &peer["streamSettings"];
+    let security = match stream["security"].as_str() {
+        Some("reality") => "realitySettings",
+        Some("tls") => "tlsSettings",
+        _ => return,
+    };
+    let Some([node]) = peer["settings"]["vnext"].as_array().map(Vec::as_slice) else {
+        return;
+    };
+    let Some(host) = node["address"].as_str() else {
+        return;
+    };
+    let canonical = |obj: &Value, fields: &[&str]| {
+        obj.as_object().is_some_and(|map| {
+            map.keys().all(|key| {
+                !fields
+                    .iter()
+                    .any(|field| key != *field && xray_json_field_matches(key, field))
+            })
+        })
+    };
+    if peer["protocol"] != "vless"
+        || !matches!(stream["network"].as_str(), None | Some("" | "tcp" | "raw"))
+        || !stream[security]["serverName"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || !canonical(
+            peer,
+            &[
+                "protocol",
+                "settings",
+                "proxySettings",
+                "streamSettings",
+                "targetStrategy",
+            ],
+        )
+        || !canonical(&peer["settings"], &["vnext", "address"])
+        || !canonical(node, &["address", "port"])
+        || !canonical(stream, &["network", "security", "sockopt", security])
+        || !canonical(&stream[security], &["serverName"])
+        || peer.get("proxySettings").is_some()
+        || peer.get("targetStrategy").is_some()
+        || peer["settings"].get("address").is_some()
+        || stream["sockopt"].as_object().is_some_and(|socket| {
+            socket.keys().any(|key| {
+                ["dialerProxy", "domainStrategy", "addressPortStrategy"]
+                    .iter()
+                    .any(|field| xray_json_field_matches(key, field))
+            })
+        })
+    {
+        return;
+    }
+    if let Some(address) = config.pointer_mut("/outbounds/0/settings/vnext/0/address") {
+        if *address == host {
+            *address = json!(ip);
+        }
+    }
+}
+
 pub(crate) fn bind_tun_outbounds(config: &mut Value, interface: &str) -> Result<(), String> {
     if interface.is_empty()
         || interface == TUN_INTERFACE_NAME
@@ -1792,6 +1869,93 @@ mod fragment_compat_tests {
             assert_eq!(tun["sniffing"]["routeOnly"], true);
             assert_eq!(runtime["routing"]["domainStrategy"], "AsIs");
         }
+    }
+
+    #[test]
+    fn tun_peer_uses_its_preflight_address_without_changing_tls_or_subscription() {
+        let mut source = fixture();
+        source["outbounds"].as_array_mut().unwrap().truncate(1);
+        source["routing"] = json!({"rules":[]});
+        let peer = &mut source["outbounds"][0];
+        peer["settings"]["vnext"][0]["address"] = json!("transport.example");
+        peer["streamSettings"]["realitySettings"]["serverName"] = json!("front.example");
+        let mut input = template(source.clone());
+        input.full_config = None;
+        input.profile_kind = Some("node".into());
+        let policy = SplitTunnelRulePlan {
+            process_matches: vec![],
+            direct_process_matches: vec![],
+            resolved_apps: 0,
+            resolved_services: 0,
+            skipped_notes: vec![],
+            default_vpn: true,
+        };
+        let (mut runtime, plan, _) = build_xray_config_with_plan(
+            &input,
+            "tun",
+            "ipv4",
+            Some("192.0.2.1"),
+            Some(policy),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(plan.default_vpn);
+        let mut expected = runtime.clone();
+        let path = "/outbounds/0/settings/vnext/0/address";
+        assert_eq!(expected.pointer(path).unwrap(), "transport.example");
+        *expected.pointer_mut(path).unwrap() = json!("9.9.9.9");
+        bind_tun_outbounds(&mut expected, "Ethernet").unwrap();
+        bind_tun_outbounds(&mut runtime, "Ethernet").unwrap();
+        pin_tun_peer(&mut runtime, &input, &["9.9.9.9".to_string()]);
+        assert_eq!(runtime.pointer(path).unwrap(), "9.9.9.9");
+        assert_eq!(runtime, expected);
+        assert!(input.full_config.is_none());
+        assert_eq!(input.outbound, source["outbounds"][0]);
+    }
+
+    #[test]
+    fn tun_peer_leaves_ambiguous_names_transports_and_graphs_to_xray() {
+        let baseline = fixture();
+        let mut input = template(baseline.clone());
+        input.profile_kind = Some("node".into());
+        input.full_config = None;
+        let old = input.outbound.clone();
+        let check = |t: &RuntimeTemplate, ips: &[&str]| {
+            let original = json!({"outbounds":[t.outbound.clone()]});
+            let mut cfg = original.clone();
+            pin_tun_peer(
+                &mut cfg,
+                t,
+                &ips.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
+            );
+            assert_eq!(cfg, original);
+        };
+        check(&input, &["127.0.0.1"]);
+        check(&input, &["9.9.9.9", "8.8.8.8"]);
+        let one = &["9.9.9.9"];
+        for (parent, name, value) in [
+            ("/streamSettings/realitySettings", "serverName", json!("")),
+            ("/streamSettings", "network", json!("ws")),
+            ("/streamSettings", "sockopt", json!({"DialerProxy":"other"})),
+            ("", "proxySettings", json!({"tag":"other"})),
+            ("/settings/vnext/0", "Address", json!("alias.example")),
+            (
+                "/settings",
+                "vnext",
+                json!([old["settings"]["vnext"][0], old["settings"]["vnext"][0]]),
+            ),
+        ] {
+            input.outbound = old.clone();
+            input.outbound.pointer_mut(parent).unwrap()[name] = value;
+            check(&input, one);
+        }
+        input.outbound = old;
+        input.full_config = Some(baseline);
+        check(&input, one);
+        input.full_config = None;
+        input.profile_kind = Some("auto".into());
+        check(&input, one);
     }
 
     #[test]
