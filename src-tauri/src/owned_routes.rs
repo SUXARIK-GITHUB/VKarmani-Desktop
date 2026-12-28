@@ -2112,13 +2112,16 @@ fn route_journal_status(backend: &mut impl RouteBackend, journal: &RouteJournal)
 pub(crate) fn owned_route_summary(app: &AppHandle) -> (String, Vec<OwnedRoute>) {
     #[cfg(target_os = "windows")]
     {
-        match windows::backend(app).and_then(|backend| windows::load(&backend)) {
+        // A readback must not create the directory or launch an ACL writer.
+        let Ok(root) = runtime_output_path(app) else {
+            return ("unavailable".into(), vec![]);
+        };
+        let mut query = windows::WindowsRoutes {
+            path: root.join("owned-tun-routes-v1.dpapi"),
+        };
+        match windows::load(&query) {
             Ok(None) => ("none".into(), vec![]),
             Ok(Some(journal)) => {
-                let mut query = match windows::backend(app) {
-                    Ok(value) => value,
-                    Err(_) => return ("unavailable".into(), vec![]),
-                };
                 let status = route_journal_status(&mut query, &journal);
                 (
                     status.into(),

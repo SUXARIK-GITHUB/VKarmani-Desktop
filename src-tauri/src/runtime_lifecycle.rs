@@ -44,7 +44,6 @@ pub(crate) fn terminate_child_with_timeout(
 pub(crate) struct PendingXray {
     child: Option<OwnedXrayProcess>,
     app: AppHandle,
-    config_path: PathBuf,
     network_mode: String,
     tun_server_ips: Vec<String>,
 }
@@ -52,14 +51,12 @@ impl PendingXray {
     pub(crate) fn new(
         child: OwnedXrayProcess,
         app: AppHandle,
-        config_path: PathBuf,
         network_mode: String,
         tun_server_ips: Vec<String>,
     ) -> Self {
         Self {
             child: Some(child),
             app,
-            config_path,
             network_mode,
             tun_server_ips,
         }
@@ -81,39 +78,179 @@ impl std::ops::DerefMut for PendingXray {
 }
 impl Drop for PendingXray {
     fn drop(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            let pid = child.id();
-            let stopped = terminate_child_with_timeout(child, Duration::from_secs(3)).is_some();
-            child.release_integrity();
+        if let Some(mut child) = self.child.take() {
             let state = self.app.state::<AppState>();
+            let stopped =
+                terminate_child_with_timeout(&mut child, Duration::from_secs(3)).is_some();
+            // Keep KILL_ON_JOB_CLOSE. Retain the process handle for the subsequent exit read.
+            child.release_integrity();
+            let mut pending = PendingStartStop {
+                child,
+                stopped,
+                routes_pending: self.network_mode == "tun",
+                tun_server_ips: std::mem::take(&mut self.tun_server_ips),
+            };
             if stopped {
-                clear_starting_runtime(&state, pid);
-                if self.network_mode == "tun" {
-                    if let Err(error) = cleanup_tun_routes_for_app(
+                if let Err(error) = pending.restore_routes(&self.app) {
+                    let _ = append_runtime_event(
                         &self.app,
-                        TUN_INTERFACE_NAME,
-                        &self.tun_server_ips,
-                    ) {
-                        let _ = append_runtime_event(
-                            &self.app,
-                            &format!("ROUTE_CLEANUP_INCOMPLETE: {error}"),
-                        );
-                    }
+                        &format!("ROUTE_CLEANUP_INCOMPLETE: {error}"),
+                    );
                 }
-                let _ = fs::remove_file(&self.config_path);
+                // PreparedRuntimeConfig owns cleanup of the unpublished file.
             } else {
                 let _ = append_runtime_event(
                     &self.app,
-                    "PROCESS_STOP_UNCONFIRMED: pending Xray exited without confirmed cleanup",
+                    "PROCESS_STOP_UNCONFIRMED: pending Xray exit not observed",
                 );
             }
-            if let Err(error) = restore_saved_proxy_state(&self.app, &state, "pending_start_failed")
-            {
+            let proxy = restore_saved_proxy_state(&self.app, &state, "pending_start_failed");
+            if let Err(error) = &proxy {
                 let _ =
                     append_runtime_event(&self.app, &format!("PROXY_CLEANUP_INCOMPLETE: {error}"));
             }
+            if stopped && !pending.routes_pending && proxy.is_ok() {
+                clear_starting_runtime(&state, pending.child.id());
+            } else {
+                // Starts are serialized and must drain this slot before another launch.
+                let mut slot = state
+                    .pending_start_stop
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                debug_assert!(slot.is_none());
+                *slot = Some(pending);
+            }
         }
     }
+}
+
+pub(crate) struct PendingStartStop {
+    child: OwnedXrayProcess,
+    stopped: bool,
+    routes_pending: bool,
+    tun_server_ips: Vec<String>,
+}
+
+impl PendingStartStop {
+    fn confirm_exit(&mut self, state: &AppState) -> Result<(), String> {
+        if state
+            .runtime
+            .lock()
+            .map_err(|_| "NETWORK_RUNTIME_UNAVAILABLE")?
+            .is_some()
+            || state
+                .starting_runtime
+                .lock()
+                .map_err(|_| "NETWORK_RUNTIME_UNAVAILABLE")?
+                .as_ref()
+                .map(|core| core.pid)
+                != Some(self.child.id())
+        {
+            return Err("PROCESS_STOP_UNCONFIRMED: conflicting ownership".into());
+        }
+        if !self.stopped {
+            if terminate_child_with_timeout(&mut self.child, Duration::from_secs(3)).is_none() {
+                return Err("PROCESS_STOP_UNCONFIRMED: pending Xray".into());
+            }
+            self.stopped = true;
+        }
+        Ok(())
+    }
+
+    fn restore_routes(&mut self, app: &AppHandle) -> Result<(), String> {
+        if self.routes_pending {
+            cleanup_tun_routes_for_app(app, TUN_INTERFACE_NAME, &self.tun_server_ips)?;
+            self.routes_pending = false;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod pending_start_tests {
+    use super::*;
+
+    fn pending_process() -> PendingStartStop {
+        let mut command =
+            Command::new("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 20",
+        ]);
+        hide_child_console(&mut command);
+        let child = OwnedXrayProcess::attach(command.spawn().unwrap()).unwrap();
+        PendingStartStop {
+            child,
+            stopped: false,
+            routes_pending: true,
+            tun_server_ips: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn retry_rejects_missing_or_foreign_marker_before_touching_child_or_routes() {
+        let state = AppState::default();
+        let mut pending = pending_process();
+        let pid = pending.child.id();
+        for marker in [None, Some(std::process::id())] {
+            *state.starting_runtime.lock().unwrap() = marker.map(|pid| StartingCore {
+                pid,
+                config_hash: String::new(),
+            });
+            assert!(pending
+                .confirm_exit(&state)
+                .unwrap_err()
+                .starts_with("PROCESS_STOP_UNCONFIRMED"));
+            assert!(!pending.stopped && pending.routes_pending);
+            assert!(pending.child.try_wait().unwrap().is_none());
+        }
+        *state.starting_runtime.lock().unwrap() = Some(StartingCore {
+            pid,
+            config_hash: String::new(),
+        });
+        pending.confirm_exit(&state).unwrap();
+        assert!(pending.child.try_wait().unwrap().is_some());
+        // Network repair is separate. A confirmed exit must not forget the pending route work.
+        assert!(pending.stopped && pending.routes_pending);
+        assert_eq!(
+            state.starting_runtime.lock().unwrap().as_ref().unwrap().pid,
+            pid
+        );
+        pending.confirm_exit(&state).unwrap();
+    }
+
+    #[test]
+    fn retry_observes_exit_on_the_original_handle_after_job_close() {
+        let mut pending = pending_process();
+        let state = AppState::default();
+        *state.starting_runtime.lock().unwrap() = Some(StartingCore {
+            pid: pending.child.id(),
+            config_hash: String::new(),
+        });
+        pending.child.release_integrity();
+        pending.confirm_exit(&state).unwrap();
+        assert!(pending.stopped && pending.child.try_wait().unwrap().is_some());
+    }
+}
+
+pub(crate) fn retry_pending_start(
+    app: &AppHandle,
+    state: &tauri::State<AppState>,
+) -> Result<(), String> {
+    let mut slot = state
+        .pending_start_stop
+        .lock()
+        .map_err(|_| "PROCESS_STOP_UNCONFIRMED: pending state unavailable")?;
+    if let Some(item) = slot.as_mut() {
+        item.confirm_exit(state)?;
+        item.restore_routes(app)?;
+        restore_saved_proxy_state(app, state, "pending_start_retry")?;
+        clear_starting_runtime(state, item.child.id());
+        slot.take();
+    }
+    Ok(())
 }
 
 pub(crate) const MAX_XRAY_SELF_RESTARTS: u8 = 3;
@@ -228,6 +365,7 @@ pub(crate) fn stop_managed_or_starting_runtime(
     restore_proxy: bool,
     reason: &str,
 ) -> Result<(), String> {
+    retry_pending_start(app, state)?;
     let stopped_starting = stop_starting_runtime(app, state, reason);
     stop_existing_runtime(app, state, restore_proxy)?;
 

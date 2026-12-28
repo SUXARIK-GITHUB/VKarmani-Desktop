@@ -695,7 +695,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn harden_runtime_output_dir(_path: &Path) {}
 
-pub(crate) fn runtime_output_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn runtime_output_path(app: &AppHandle) -> Result<PathBuf, String> {
     let base = if local_test_build() {
         application_data_root(app)
     } else {
@@ -706,7 +706,11 @@ pub(crate) fn runtime_output_dir(app: &AppHandle) -> Result<PathBuf, String> {
     }
     .map_err(|error| format!("Не удалось определить каталог данных: {error}"))?;
 
-    let path = base.join("runtime");
+    Ok(base.join("runtime"))
+}
+
+pub(crate) fn runtime_output_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let path = runtime_output_path(app)?;
     fs::create_dir_all(&path)
         .map_err(|error| format!("Не удалось создать runtime каталог: {error}"))?;
     harden_runtime_output_dir(&path);

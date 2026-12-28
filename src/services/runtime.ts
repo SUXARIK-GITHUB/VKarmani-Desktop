@@ -5,6 +5,7 @@ import { redactSensitiveText } from '../utils/redaction';
 import type {
   ConnectivityProbe,
   ProxyStatus,
+  ConnectAttempt,
   RuntimeStatus,
   TrafficSnapshot,
   RunningAppInfo,
@@ -258,7 +259,8 @@ export async function requestNativeConnect(
   ipStack: IpStack = 'ipv4',
   reconnect = false,
   routingExclusions?: RoutingExclusionSettings,
-  tunRoutingMode: 'all' | 'selected' | 'exclude' = 'selected'
+  tunRoutingMode: 'all' | 'selected' | 'exclude' = 'selected',
+  connectAttempt?: ConnectAttempt
 ) {
   if (!isTauriRuntime) {
     return getNativeRuntimeStatus();
@@ -270,6 +272,7 @@ export async function requestNativeConnect(
   }
 
   return invokeTauri<RuntimeStatus>('request_connect', {
+    ...(connectAttempt && { connectAttempt }),
     serverId: server.id,
     serverLabel: `${server.country}, ${server.city}`,
     serverFingerprint: buildServerRuntimeFingerprint(server),

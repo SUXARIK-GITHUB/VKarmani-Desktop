@@ -91,6 +91,7 @@ import type {
   ProxyStatus,
   RemnawaveSession,
   RunningAppInfo,
+  ConnectAttempt,
   RuntimeStatus,
   SessionRecord,
   TrafficSnapshot,
@@ -206,6 +207,7 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
   const vpnIpProbeSeqRef = useRef(0);
   const postConnectProbeSeqRef = useRef(0);
   const pendingServerSwitchRef = useRef<PendingServerSwitch | null>(null);
+  const serverChoiceSeqRef = useRef(0);
   const pendingTunnelModeRef = useRef<AppSettings['tunnelMode'] | null>(null);
   const pendingIpStackRef = useRef<AppSettings['ipStack'] | null>(null);
   const pendingSplitTunnelReconnectRef = useRef(false);
@@ -1176,6 +1178,33 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
     return operationManager.run(action, operation);
   }
 
+  function nextConnectAttempt(previous?: RuntimeStatus): ConnectAttempt | undefined {
+    const id = globalThis.crypto?.randomUUID?.();
+    if (!previous) return id ? { id } : undefined;
+    const last = previous.lastOperation;
+    if (!id || !last?.attemptId || id === last.attemptId || previous.runtimeRevision == null) {
+      throw new Error('CONNECT_SUPERSEDED');
+    }
+    return { id, after: { operationId: last.id, revision: previous.runtimeRevision, attemptId: last.attemptId } };
+  }
+
+  function canRecoverRuntime(snapshot: RuntimeStatus | null, origin: RuntimeStatus,
+    attempt: ConnectAttempt | undefined): snapshot is RuntimeStatus {
+    // A degraded listener can set tunnelActive=false while its process is still owned.
+    if (!snapshot || snapshot.bridge !== 'tauri' || origin.bridge !== 'tauri'
+      || !origin.nativeInstanceId || snapshot.nativeInstanceId !== origin.nativeInstanceId
+      || !Number.isSafeInteger(origin.runtimeRevision) || !Number.isSafeInteger(snapshot.runtimeRevision)
+      || (snapshot.runtimeRevision ?? -1) <= (origin.runtimeRevision ?? -1)) return false;
+    const last = snapshot.lastOperation;
+    return !snapshot.operation && snapshot.tunnelActive === false && snapshot.runtimeId == null
+      && snapshot.xrayPid == null && snapshot.runtimeConfigHash == null
+      && snapshot.proxyOwnership === 'none' && snapshot.routeOwnership === 'none'
+      && Array.isArray(snapshot.ownedRoutes) && snapshot.ownedRoutes.length === 0
+      && !!attempt?.id && last?.attemptId === attempt.id
+      && last.kind === 'connect' && last.outcome === 'failed'
+      && Number.isSafeInteger(last.id) && last.id > (origin.lastOperation?.id ?? 0);
+  }
+
   function isConnectionActionBusy() {
     return connectionActionLock.current || connectionStateRef.current === 'connecting' || connectionStateRef.current === 'disconnecting';
   }
@@ -1195,8 +1224,9 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
   }
 
   function isTransientReconnectStartError(message: string) {
-    return message.includes('Runtime уже выполняет другое действие')
-      || message.includes('Локальные порты VKarmani уже заняты')
+    // Admission timed out before the lease existed. There is no owned failure to retry.
+    if (message.includes('Runtime уже выполняет другое действие')) return false;
+    return message.includes('Локальные порты VKarmani уже заняты')
       || message.includes('локальные порты не стали готовы')
       || message.includes('Xray runtime не стал готовым')
       || message.includes('Connection refused')
@@ -1341,13 +1371,17 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
       if (queuedServer) {
         pendingServerSwitchRef.current = null;
         const nextServer = getServerById(queuedServer.nextServerId);
-        const previousServer = getServerById(queuedServer.previousServerId);
+        const choice = serverChoiceSeqRef.current;
+        const previousServer = getConnectedRuntimeServer();
+        if (nextServer && runtimeConfirmsTargetServer(runtimeStatusRef.current, nextServer.id,
+          buildServerRuntimeFingerprint(nextServer))) return;
 
         if (!nextServer) {
           return;
         }
 
         const nextRuntimeServer = await resolveServerForConnection(nextServer, false);
+        if (choice !== serverChoiceSeqRef.current) return;
         if (!nextRuntimeServer?.runtimeTemplate || nextRuntimeServer.id !== nextServer.id) {
           if (previousServer?.id) {
             selectedServerIdRef.current = previousServer.id;
@@ -1362,7 +1396,7 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
 
         if (connectionStateRef.current === 'connected') {
           void writeNativeRoutingLog('Выполняем отложенное переключение сервера.', `${reason} | ${nextRuntimeServer.country}, ${nextRuntimeServer.city}`);
-          await handleReconnectToServer(nextRuntimeServer, previousServer ?? nextRuntimeServer);
+          await handleReconnectToServer(nextRuntimeServer, previousServer);
           return;
         }
       }
@@ -1703,6 +1737,8 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
     }
 
     connectionActionLock.current = true;
+    const modeOrigin = runtimeStatusRef.current;
+    let modeAttempt: ConnectAttempt | undefined;
     let managedModeReconnectStarted = false;
     try {
       const previousMode = currentSettings.tunnelMode;
@@ -1745,7 +1781,9 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
 
         setConnectionStateSafe('connecting');
         await sleep(30);
+        modeAttempt = nextConnectAttempt();
         const response = await remnawaveClient.connect(serverForReconnect, {
+          connectAttempt: modeAttempt,
           useSystemProxy: shouldUseSystemProxy(nextMode, previousUseSystemProxy),
           probeAfterConnect: false,
           tunnelMode: nextMode,
@@ -1797,7 +1835,22 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
             invalidateConnectionProbes();
             setConnectionStateSafe('connecting');
             await sleep(120);
+            const observed = await refreshDiagnosticsAndRuntime();
+            if (pendingDisconnectAfterBusyRef.current || !canRecoverRuntime(observed, modeOrigin, modeAttempt)) {
+              if (observed && !observed.operation && observed.tunnelActive) {
+                connectedServerIdRef.current = observed.lastPreparedServerId ?? '';
+                setConnectedServerId(connectedServerIdRef.current);
+                setConnectionStateSafe('connected');
+              } else if (observed && !observed.operation && observed.tunnelActive === false) {
+                connectedServerIdRef.current = '';
+                setConnectedServerId('');
+                setConnectionStateSafe('idle');
+              }
+              pushToast(modeError.message, 'error');
+              return;
+            }
             const rollbackResponse = await remnawaveClient.connect(serverForReconnect, {
+              connectAttempt: nextConnectAttempt(observed),
               useSystemProxy: shouldUseSystemProxy(previousMode, previousUseSystemProxy),
               probeAfterConnect: false,
               tunnelMode: previousMode,
@@ -1832,13 +1885,24 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
         }
 
         if (!rollbackSucceeded) {
+          const latest = await refreshDiagnosticsAndRuntime();
+          if (!latest || latest.operation) {
+            pushToast(modeError.message, 'error');
+            return;
+          }
+          if (latest.tunnelActive) {
+            connectedServerIdRef.current = latest.lastPreparedServerId ?? '';
+            setConnectedServerId(connectedServerIdRef.current);
+            setConnectionStateSafe('connected');
+            pushToast(modeError.message, 'error');
+            return;
+          }
           setConnectionStateSafe('idle');
           setConnectedServerId('');
           connectedServerIdRef.current = '';
           setVpnExternalIp('—');
           setConnectivityProbe(null);
           setSessionDuration(0);
-          await refreshDiagnosticsAndRuntime();
           await refreshPrimaryExternalIp();
           pushToast(modeError.message, 'error');
         }
@@ -2145,7 +2209,9 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
 
   async function handleReconnectToServer(nextServer: VpnServer, previousServer: VpnServer | null, rollbackSettings?: Partial<AppSettings>) {
     const currentConnectedServer = getConnectedRuntimeServer();
-    const rollbackServer = currentConnectedServer ?? previousServer;
+    const rollbackServer = currentConnectedServer ?? (previousServer && runtimeConfirmsTargetServer(
+      runtimeStatusRef.current, previousServer.id, buildServerRuntimeFingerprint(previousServer)
+    ) ? previousServer : null);
 
     if (isConnectionActionBusy()) {
       pendingServerSwitchRef.current = {
@@ -2158,6 +2224,9 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
 
     connectionActionLock.current = true;
     const attemptId = nextConnectionAttemptId();
+    let recoveryOrigin = runtimeStatusRef.current;
+    let connectAttempt: ConnectAttempt | undefined;
+    let retryRefused = false;
     beginManagedReconnect(nextServer.id, rollbackServer?.id ?? '');
     let pendingTargetServer = nextServer;
 
@@ -2209,7 +2278,8 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
 
       for (let attemptIndex = 0; attemptIndex < 3; attemptIndex += 1) {
         try {
-          response = await remnawaveClient.connect(targetServer, reconnectOptions);
+          connectAttempt = nextConnectAttempt(attemptIndex === 0 ? undefined : recoveryOrigin);
+          response = await remnawaveClient.connect(targetServer, { ...reconnectOptions, connectAttempt });
           break;
         } catch (startError) {
           lastStartError = startError;
@@ -2223,7 +2293,13 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
             `attempt=${attemptIndex + 1}/3 | ${startMessage}`
           );
           await sleep(attemptIndex === 0 ? 550 : 1250);
-          await refreshDiagnosticsAndRuntime();
+          const observed = await refreshDiagnosticsAndRuntime();
+          if (!isConnectionAttemptCurrent(attemptId) || pendingDisconnectAfterBusyRef.current
+            || !canRecoverRuntime(observed, recoveryOrigin, connectAttempt)) {
+            retryRefused = true;
+            throw startError;
+          }
+          recoveryOrigin = observed;
         }
       }
 
@@ -2277,15 +2353,19 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
         settingsRef.current = { ...settingsRef.current, ...rollbackSettings };
         setSettings(current => ({ ...current, ...rollbackSettings }));
       }
-      if (recovery === 'active') {
-        const active = serversRef.current.find(server => runtimeConfirmsTargetServer(snapshot, server.id, buildServerRuntimeFingerprint(server)));
+      const reconcileActive = (observed: RuntimeStatus | null) => {
+        const active = serversRef.current.find(server => runtimeConfirmsTargetServer(observed, server.id, buildServerRuntimeFingerprint(server)));
         if (active) {
+          activeRuntimeProfileRef.current = active;
           connectedServerIdRef.current = active.id;
           setConnectedServerId(active.id);
           selectedServerIdRef.current = active.id;
           setSelectedServerId(active.id);
           setConnectionStateSafe('connected');
         }
+      };
+      if (recovery === 'active') {
+        reconcileActive(snapshot);
         setErrorText(switchError.message);
         pushToast(switchError.message, 'error');
         return;
@@ -2295,9 +2375,11 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
         pushToast(switchError.message, 'error');
         return;
       }
-      if (rollbackServer?.runtimeTemplate && !pendingDisconnectAfterBusyRef.current) {
+      if (!retryRefused && rollbackServer?.runtimeTemplate && !pendingDisconnectAfterBusyRef.current
+        && canRecoverRuntime(snapshot, recoveryOrigin, connectAttempt)) {
         try {
           const response = await remnawaveClient.connect(rollbackServer, {
+            connectAttempt: nextConnectAttempt(snapshot),
             useSystemProxy: shouldUseSystemProxy(settingsRef.current.tunnelMode, settingsRef.current.useSystemProxy),
             probeAfterConnect: false, tunnelMode: settingsRef.current.tunnelMode, tunRoutingMode: settingsRef.current.tunRoutingMode,
             splitTunnelEntries: splitTunnelEntriesRef.current, ipStack: settingsRef.current.ipStack,
@@ -2324,7 +2406,9 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
       }
       const finalSnapshot = await refreshDiagnosticsAndRuntime();
       if (!isConnectionAttemptCurrent(attemptId)) return;
-      if (connectionFailureState(finalSnapshot, attemptId, connectionAttemptSeqRef.current, pendingDisconnectAfterBusyRef.current) === 'idle') {
+      const finalState = connectionFailureState(finalSnapshot, attemptId, connectionAttemptSeqRef.current, pendingDisconnectAfterBusyRef.current);
+      if (finalState === 'active') reconcileActive(finalSnapshot);
+      if (finalState === 'idle') {
         setConnectivityProbe(null); setVpnExternalIp('—'); setSessionDuration(0);
         setConnectedServerId(''); connectedServerIdRef.current = ''; setConnectionStateSafe('idle');
       }
@@ -2400,21 +2484,16 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
   }
 
   async function handleSelectServer(nextServerId: string) {
-    if (nextServerId === selectedServerIdRef.current) {
-      return;
-    }
-
     const nextServer = getServerById(nextServerId);
+    if (!nextServer) return;
+    const choice = ++serverChoiceSeqRef.current;
+    pendingServerSwitchRef.current = null;
+    if (nextServerId === selectedServerIdRef.current
+      && (!managedReconnectRef.current || managedReconnectRef.current.targetServerId === nextServerId)) return;
     const previousServer = connectionStateRef.current === 'connected'
       ? getConnectedRuntimeServer() ?? getServerById(selectedServerIdRef.current) ?? selectedServer
       : getServerById(selectedServerIdRef.current) ?? selectedServer;
-    if (nextServer) {
-      void writeNativeInterfaceLog('Выбран сервер.', `${nextServer.country}, ${nextServer.city}`);
-    }
-
-    if (!nextServer) {
-      return;
-    }
+    void writeNativeInterfaceLog('Выбран сервер.', `${nextServer.country}, ${nextServer.city}`);
 
     if (connectionStateRef.current === 'idle') {
       selectedServerIdRef.current = nextServerId;
@@ -2438,6 +2517,7 @@ export default function App({ safeStart = false }: { safeStart?: boolean } = {})
 
     if (connectionStateRef.current === 'connected') {
       const nextRuntimeServer = await resolveServerForConnection(nextServer, false);
+      if (choice !== serverChoiceSeqRef.current) return;
       if (!nextRuntimeServer?.runtimeTemplate || nextRuntimeServer.id !== nextServer.id) {
         pushToast(
           tr(language, 'Для этого сервера ещё нет live-конфига. Текущее подключение оставлено без изменений.', 'This server is not runtime-ready yet. The current connection was left unchanged.'),

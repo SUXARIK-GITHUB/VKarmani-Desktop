@@ -9,6 +9,7 @@ import type {
   ProfileSyncInfo,
   RemnawaveSession,
   RemnawaveSource,
+  ConnectAttempt,
   RuntimeStatus,
   SessionRecord,
   SplitTunnelEntry,
@@ -1261,6 +1262,7 @@ export class RemnawaveClient {
       routingExclusions?: RoutingExclusionSettings;
       ipStack?: IpStack;
       reconnect?: boolean;
+      connectAttempt?: ConnectAttempt;
     } = {}
   ): Promise<ConnectResult> {
     await previewDelay(250);
@@ -1299,7 +1301,10 @@ export class RemnawaveClient {
       let startedConfigPath: string | undefined;
 
       try {
-        const runtime = await requestNativeConnect(exists, networkMode, activeSplitTunnelEntries, ipStack, Boolean(options.reconnect), options.routingExclusions, tunRoutingMode);
+        const request: Parameters<typeof requestNativeConnect> = [exists, networkMode, activeSplitTunnelEntries, ipStack,
+          Boolean(options.reconnect), options.routingExclusions, tunRoutingMode];
+        if (options.connectAttempt) request[7] = options.connectAttempt;
+        const runtime = await requestNativeConnect(...request);
         startedConfigPath = runtime.configPath;
         if (!startedConfigPath) throw new Error('Native runtime не подтвердил ownership config path.');
 

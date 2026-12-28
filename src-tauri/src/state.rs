@@ -38,6 +38,7 @@ pub(crate) struct AppState {
     pub(crate) traffic: Mutex<TrafficAccumulator>,
     pub(crate) physical_recovery: Mutex<PhysicalRecoveryPolicy>,
     pub(crate) starting_runtime: Mutex<Option<StartingCore>>,
+    pub(crate) pending_start_stop: Mutex<Option<PendingStartStop>>,
     pub(crate) last_exit_code: Mutex<Option<i32>>,
     pub(crate) operation_lock: Mutex<()>,
     pub(crate) operation_machine: Mutex<OperationMachine>,

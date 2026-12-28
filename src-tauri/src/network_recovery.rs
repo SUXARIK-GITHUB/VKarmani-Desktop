@@ -78,7 +78,8 @@ pub(crate) struct PhysicalRecoveryPolicy {
 }
 impl PhysicalRecoveryPolicy {
     pub(crate) fn record_suspend_clock(&mut self, total_ms: Option<u64>) {
-        self.clock_authoritative = total_ms.is_some();
+        // A cumulative clock can explain a gap only if both endpoints are known.
+        self.clock_authoritative = total_ms.is_some() && self.suspend_clock.is_some();
         if let (Some(prior), Some(current)) = (self.suspend_clock, total_ms) {
             if current.saturating_sub(prior) >= SUSPEND_CLOCK_TOLERANCE_MS {
                 self.resume_pending = true;
@@ -358,6 +359,61 @@ mod tests {
         assert!(!policy.observe(3_624_000, 2, &active, Some(active.clone())));
         assert!(!policy.observe(3_628_000, 2, &active, Some(active.clone()))); // Cooldown.
     }
+    #[test]
+    fn missing_suspend_endpoint_uses_gap_fallback_only_for_the_affected_interval() {
+        let active = binding();
+        for (prior, current, expected) in [
+            (None, Some(42), true),
+            (Some(42), None, true),
+            (None, None, true),
+            (Some(41), Some(42), false),
+        ] {
+            let mut policy = PhysicalRecoveryPolicy::default();
+            let gap = RESUME_GAP_MS * 2;
+            policy.record_suspend_clock(prior);
+            assert!(!policy.observe(0, 1, &active, Some(active.clone())));
+            policy.record_suspend_clock(current);
+            assert!(!policy.observe(gap, 1, &active, Some(active.clone())));
+            policy.record_suspend_clock(Some(43));
+            assert_eq!(
+                policy.observe(gap + STABLE_MS, 1, &active, Some(active.clone())),
+                expected
+            );
+            policy.record_suspend_clock(Some(44));
+            let later = gap + STABLE_MS + COOLDOWN_MS + RESUME_GAP_MS;
+            assert!(!policy.observe(later, 1, &active, Some(active.clone())));
+            policy.record_suspend_clock(Some(45));
+            assert!(!policy.observe(later + STABLE_MS, 1, &active, Some(active.clone())));
+        }
+    }
+
+    #[test]
+    fn missing_suspend_endpoint_does_not_cross_epochs_or_promote_an_unstable_route() {
+        let active = binding();
+        let mut policy = PhysicalRecoveryPolicy::default();
+        policy.record_suspend_clock(None);
+        assert!(!policy.observe(0, 1, &active, None));
+        policy.record_suspend_clock(Some(10));
+        assert!(!policy.observe(RESUME_GAP_MS, 2, &active, Some(active.clone())));
+        assert!(!policy.observe(RESUME_GAP_MS + STABLE_MS, 2, &active, Some(active.clone())));
+        policy.record_suspend_clock(None);
+        assert!(!policy.observe(RESUME_GAP_MS * 3, 2, &active, None));
+        policy.record_suspend_clock(Some(15));
+        assert!(!policy.observe(RESUME_GAP_MS * 4, 2, &active, Some(active.clone())));
+        assert!(!policy.observe(
+            RESUME_GAP_MS * 4 + STABLE_MS - 1,
+            2,
+            &active,
+            Some(active.clone())
+        ));
+        assert!(policy.observe(
+            RESUME_GAP_MS * 4 + STABLE_MS,
+            2,
+            &active,
+            Some(active.clone())
+        ));
+    }
+
     #[test]
     fn dhcp_gateway_luid_and_alias_each_require_fresh_stable_observation() {
         let active = binding();

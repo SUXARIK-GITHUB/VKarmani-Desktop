@@ -644,6 +644,7 @@ pub(crate) async fn request_connect(
     tun_routing_mode: Option<String>,
     ip_stack: Option<String>,
     reconnect: Option<bool>,
+    connect_attempt: Option<ConnectAttempt>,
     split_tunnel_entries: Option<Vec<SplitTunnelEntryPayload>>,
     routing_exclusions: Option<RoutingExclusionSettingsPayload>,
     app: AppHandle,
@@ -667,6 +668,7 @@ pub(crate) async fn request_connect(
             tun_routing_mode,
             ip_stack,
             reconnect,
+            connect_attempt,
             split_tunnel_entries,
             routing_exclusions,
             app,
@@ -768,6 +770,7 @@ struct ConnectRequest {
     tun_routing_mode: Option<String>,
     ip_stack: Option<String>,
     reconnect: Option<bool>,
+    connect_attempt: Option<ConnectAttempt>,
     split_tunnel_entries: Option<Vec<SplitTunnelEntryPayload>>,
     routing_exclusions: Option<RoutingExclusionSettingsPayload>,
     app: AppHandle,
@@ -784,6 +787,7 @@ fn request_connect_blocking(request: ConnectRequest) -> Result<RuntimeStatus, St
         tun_routing_mode,
         ip_stack,
         reconnect,
+        connect_attempt,
         split_tunnel_entries,
         routing_exclusions,
         app,
@@ -808,7 +812,21 @@ fn request_connect_blocking(request: ConnectRequest) -> Result<RuntimeStatus, St
         return Err("Сейчас поддерживается только Xray runtime family.".into());
     }
     validate_runtime_template(&runtime_template)?;
-    let mut _operation_guard = acquire_operation_lock(&state, Duration::from_secs(8), "connect")?;
+    let mut _operation_guard =
+        if let Some(after) = connect_attempt.as_ref().and_then(|a| a.after.as_ref()) {
+            begin_connect_recovery(
+                &app,
+                &state,
+                after,
+                requested_generation,
+                Duration::from_secs(45),
+            )?
+        } else {
+            acquire_operation_lock(&state, Duration::from_secs(8), "connect")?
+        };
+    if let Some(attempt) = connect_attempt {
+        _operation_guard.identify_connect(attempt.id)?;
+    }
     if state
         .operation_generation
         .load(std::sync::atomic::Ordering::Acquire)
@@ -1226,7 +1244,6 @@ fn request_connect_blocking(request: ConnectRequest) -> Result<RuntimeStatus, St
     let mut child = PendingXray::new(
         child,
         app.clone(),
-        config_path.clone(),
         normalized_network_mode.clone(),
         outbound_ips.clone(),
     );
@@ -1835,13 +1852,38 @@ pub(crate) fn repair_runtime_environment_blocking(app: AppHandle) -> Result<Runt
     let mut _operation_guard =
         acquire_operation_lock(&state, Duration::from_secs(6), "runtime-operation")?;
 
-    let is_connected = state.connected.lock().map(|value| *value).unwrap_or(false);
+    // A disconnected indicator alone cannot authorize recovery over another owner.
+    let is_connected = *state
+        .connected
+        .lock()
+        .map_err(|_| "NETWORK_RUNTIME_UNAVAILABLE")?;
+    if state
+        .runtime
+        .lock()
+        .map_err(|_| "NETWORK_RUNTIME_UNAVAILABLE")?
+        .is_some()
+        || state
+            .pending_start_stop
+            .lock()
+            .map_err(|_| "NETWORK_RUNTIME_UNAVAILABLE")?
+            .is_some()
+    {
+        return Err("PROCESS_STOP_UNCONFIRMED: disconnect the owned runtime first".into());
+    }
     if is_connected {
         return Err(
             "Сначала отключите VPN, затем запускайте восстановление runtime окружения.".into(),
         );
     }
 
+    if state
+        .starting_runtime
+        .lock()
+        .map_err(|_| "NETWORK_RUNTIME_UNAVAILABLE")?
+        .is_some()
+    {
+        return Err("PROCESS_STOP_UNCONFIRMED: startup still pending".into());
+    }
     restore_saved_proxy_state(&app, &state, "manual_runtime_repair")?;
     cleanup_tun_routes_for_app(&app, TUN_INTERFACE_NAME, &[])?;
     let _ = cleanup_runtime_config_files(&app);

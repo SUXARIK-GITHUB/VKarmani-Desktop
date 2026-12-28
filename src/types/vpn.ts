@@ -173,6 +173,11 @@ export interface ProfileSyncInfo {
   accessKeyKind?: AccessKeyKind;
 }
 
+export interface ConnectAttempt {
+  id: string;
+  after?: { operationId: number; revision: number; attemptId: string };
+}
+
 export interface RuntimeStatus {
   runtimeId?: string;
   nativeInstanceId?: string;
@@ -200,7 +205,7 @@ export interface RuntimeStatus {
   tunInterfaceName?: string;
   xrayPid?: number;
   runtimeConfigHash?: string;
-  operation?: { id: number; kind: string; stage: string; startedAt: number; deadlineAt: number; outcome?: string };
+  operation?: { id: number; attemptId?: string; kind: string; stage: string; startedAt: number; deadlineAt: number; outcome?: string };
   lastOperation?: RuntimeStatus['operation'];
   runtimeRevision?: number;
   routeOwnership?: string;
