@@ -32,21 +32,42 @@ mod luid_text {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct RouteEntry {
     route: OwnedRoute,
     applied: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct RouteJournal {
     version: u8,
     owner_pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_created_at: Option<u64>,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adapter: Option<windows::AdapterReceipt>,
     entries: Vec<RouteEntry>,
 }
 
 trait RouteBackend {
+    fn already_saved(&self, _journal: &RouteJournal) -> bool {
+        false
+    }
+    fn check_install(
+        &mut self,
+        _journal: &RouteJournal,
+        _route: &OwnedRoute,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn check_owner(
+        &mut self,
+        _journal: &RouteJournal,
+        _route: &OwnedRoute,
+        _deleting: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     fn read(&mut self, route: &OwnedRoute) -> Result<Option<OwnedRoute>, String>;
     fn create(&mut self, route: &OwnedRoute) -> Result<(), String>;
     fn delete(&mut self, route: &OwnedRoute) -> Result<(), String>;
@@ -96,37 +117,82 @@ fn cleanup_routes(
     backend: &mut impl RouteBackend,
     journal: &mut RouteJournal,
 ) -> Result<(), String> {
+    let mut conflict = None;
     for index in (0..journal.entries.len()).rev() {
         let entry = journal.entries[index].clone();
         match backend.read(&entry.route)? {
-            None => {},
+            None => {
+                // A missing row also consumes the old permission. If the trim
+                // fails, never leave the old applied=true as the retry record.
+                journal.entries.remove(index);
+                if let Err(error) = backend.save(journal) {
+                    if journal.entries.is_empty() {
+                        backend.clear()?;
+                    } else {
+                        backend.save(journal)?;
+                    }
+                    return Err(error);
+                }
+                continue;
+            }
             Some(current) if same_owned_route(&entry.route, &current) && entry.applied => {
+                backend.check_owner(journal, &entry.route, true)?;
                 // Consume permission durably before Delete. A crash or failed
                 // readback must not allow deleting a newly created identical row.
                 journal.entries[index].applied = false;
                 if let Err(error) = backend.save(journal) {
-                    journal.entries[index].applied = true;
-                    return Err(error);
+                    // A failed confirmation can leave exactly this disarmed
+                    // intent on disk. Only this invocation observed Create.
+                    // A restarted caller with applied=false never enters here.
+                    if !backend.already_saved(journal) {
+                        journal.entries[index].applied = true;
+                        return Err(error);
+                    }
                 }
                 match backend.read(&entry.route)? {
                     None => (),
                     Some(row) if same_owned_route(&entry.route, &row) => {
+                        backend.check_owner(journal, &entry.route, true)?;
                         if let Err(error) = backend.delete(&entry.route) {
                             journal.entries[index].applied = true;
                             backend.save(journal)?;
                             return Err(error);
                         }
                     }
-                    Some(_) => return Err("ROUTE_OWNER_CHANGED: route changed before delete".into()),
+                    Some(_) => {
+                        conflict = Some("ROUTE_OWNER_CHANGED: route changed before delete");
+                        continue;
+                    }
                 }
                 if !matches!(backend.read(&entry.route), Ok(None)) {
-                    return Err("ROUTE_CLEANUP_UNCONFIRMED: отсутствие маршрута не подтверждено.".into());
+                    return Err(
+                        "ROUTE_CLEANUP_UNCONFIRMED: отсутствие маршрута не подтверждено.".into(),
+                    );
                 }
-            },
-            Some(_) => return Err("ROUTE_OWNER_CHANGED: маршрут изменён или подготовлен без доказанного владения; сохранён для проверки.".into()),
+            }
+            Some(_) => {
+                // Preserve this tuple, but still roll back independent, proven
+                // entries. One foreign half must not strand the other half.
+                if entry.applied {
+                    // Matching again later cannot undo an observed replacement.
+                    journal.entries[index].applied = false;
+                    if backend.save(journal).is_err() && !backend.already_saved(journal) {
+                        backend.save(journal).map_err(|error| {
+                            format!(
+                                "ROUTE_OWNER_CHANGED: could not revoke delete permission: {error}"
+                            )
+                        })?;
+                    }
+                }
+                conflict = Some("ROUTE_OWNER_CHANGED: маршрут изменён или подготовлен без доказанного владения; сохранён для проверки.");
+                continue;
+            }
         }
         journal.entries.remove(index);
         backend.save(journal)?;
+    }
+    if let Some(error) = conflict {
+        return Err(error.into());
     }
     backend.clear()
 }
@@ -140,6 +206,7 @@ fn install_routes(
         if !valid_owned_route(route) {
             return Err("ROUTE_INVALID: недопустимый owned route.".into());
         }
+        backend.check_install(journal, route)?;
         if backend.read(route)?.is_some() {
             return Err(
                 "ROUTE_CONFLICT: маршрут уже существует; чужой маршрут не заменяется.".into(),
@@ -155,7 +222,10 @@ fn install_routes(
             journal.entries.pop();
             return Err(error);
         } // Durable intent before the OS mutation.
-        if let Err(error) = backend.create(route) {
+        if let Err(error) = backend
+            .check_install(journal, route)
+            .and_then(|_| backend.create(route))
+        {
             // Failed Create does not confer ownership, even if another writer won the race.
             journal.entries.pop();
             if let Err(save) = backend.save(journal) {
@@ -175,6 +245,7 @@ fn install_routes(
             return Err("ROUTE_CREATE_UNCONFIRMED: запись не совпала с запросом.".into());
         }
         backend.save(journal)?;
+        backend.check_install(journal, route)?;
     }
     Ok(())
 }
@@ -219,9 +290,9 @@ mod windows {
                 },
             },
             Foundation::{
-                CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
-                ERROR_NOT_FOUND, ERROR_NO_MORE_ITEMS, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
-                WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+                CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND,
+                ERROR_NO_MORE_ITEMS, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED,
+                WAIT_OBJECT_0, WAIT_TIMEOUT,
             },
             NetworkManagement::{
                 IpHelper::*,
@@ -386,7 +457,7 @@ mod windows {
             String::from_utf16_lossy(&row.Alias[..end]),
         ))
     }
-    #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
     pub(crate) struct AdapterIdentity {
         guid: [u8; 16],
         #[serde(with = "luid_text")]
@@ -405,8 +476,8 @@ mod windows {
         }
     }
 
-    #[derive(Debug, Deserialize, Serialize)]
-    struct AdapterReceipt {
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+    pub(super) struct AdapterReceipt {
         version: u8,
         identity: AdapterIdentity,
         pid: u32,
@@ -1066,15 +1137,17 @@ mod windows {
         Ok(current.identity)
     }
 
-    pub(super) fn record_adapter(
-        app: &AppHandle,
+    fn child_created_at(child: &Child) -> Result<u64, String> {
+        use std::os::windows::io::AsRawHandle;
+        process_created_at(child.as_raw_handle())
+            .map_err(|code| format!("TUN_INTERFACE_OWNER_UNKNOWN: GetProcessTimes: Win32 {code}"))
+    }
+
+    fn live_receipt(
         identity: AdapterIdentity,
         child: &mut Child,
-    ) -> Result<(), String> {
-        use std::os::windows::io::AsRawHandle;
-        let created_at = process_created_at(child.as_raw_handle()).map_err(|code| {
-            format!("TUN_INTERFACE_OWNER_UNKNOWN: GetProcessTimes: Win32 {code}")
-        })?;
+    ) -> Result<AdapterReceipt, String> {
+        let created_at = child_created_at(child)?;
         if child
             .try_wait()
             .map_err(|error| error.to_string())?
@@ -1084,15 +1157,20 @@ mod windows {
                 "TUN_INTERFACE_OWNER_EXITED: Xray exited before recording the adapter".into(),
             );
         }
-        save_adapter_receipt(
-            &adapter_receipt_path(app)?,
-            &AdapterReceipt {
-                version: 1,
-                identity,
-                pid: child.id(),
-                created_at,
-            },
-        )?;
+        Ok(AdapterReceipt {
+            version: 1,
+            identity,
+            pid: child.id(),
+            created_at,
+        })
+    }
+
+    pub(super) fn record_adapter(
+        app: &AppHandle,
+        identity: AdapterIdentity,
+        child: &mut Child,
+    ) -> Result<(), String> {
+        save_adapter_receipt(&adapter_receipt_path(app)?, &live_receipt(identity, child)?)?;
         if child
             .try_wait()
             .map_err(|error| error.to_string())?
@@ -1103,6 +1181,28 @@ mod windows {
             );
         }
         Ok(())
+    }
+
+    pub(super) fn published_adapter(
+        app: &AppHandle,
+        child: &Child,
+    ) -> Result<AdapterIdentity, String> {
+        let root = runtime_output_path(app)?;
+        let receipt = load_adapter_receipt(&root.join("owned-tun-adapter-v1.dpapi"))?
+            .ok_or("TUN_INTERFACE_OWNER_UNKNOWN: adapter receipt missing")?;
+        let journal = load(&WindowsRoutes {
+            path: root.join("owned-tun-routes-v1.dpapi"),
+            installing: None,
+        })?
+        .ok_or("TUN_ROUTES_NOT_READY: route journal missing")?;
+        if receipt.pid != child.id()
+            || receipt.created_at != child_created_at(child)?
+            || journal.owner_pid != std::process::id()
+            || journal.adapter.as_ref() != Some(&receipt)
+        {
+            return Err("TUN_INTERFACE_OWNER_UNKNOWN: Xray generation changed".into());
+        }
+        Ok(receipt.identity)
     }
 
     #[cfg(test)]
@@ -1127,6 +1227,21 @@ mod windows {
                 created_at: 200,
             },
         )
+    }
+
+    #[test]
+    fn p038_route_recovery_requires_matching_wintun_and_xray_generation() {
+        let (mut current, receipt) = adapter_fixture();
+        assert!(route_receipt(None, None, &current).is_err());
+        assert!(route_receipt(None, Some(&receipt), &current).is_ok());
+        assert!(route_receipt(Some(&receipt), None, &current).is_ok());
+        let mut newer = receipt.clone();
+        newer.created_at += 1;
+        assert!(route_receipt(Some(&receipt), Some(&newer), &current).is_err());
+        assert!(route_receipt(Some(&newer), Some(&receipt), &current).is_ok());
+        current.identity.guid[0] ^= 1;
+        assert!(route_receipt(Some(&receipt), Some(&receipt), &current).is_err());
+        assert!(route_receipt(None, Some(&receipt), &current).is_err());
     }
 
     #[test]
@@ -1434,28 +1549,29 @@ mod windows {
         assert!(expected_idle_address(&row));
     }
 
-    fn verify_owned_interface(luid: u64) -> Result<(), String> {
+    fn owned_interface(luid: u64) -> Result<AdapterObservation, String> {
         let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
         row.InterfaceLuid = NET_LUID_LH { Value: luid };
         let status = unsafe { GetIfEntry2(&mut row) };
-        if status == ERROR_FILE_NOT_FOUND {
-            // Absence does not authorize deletion by a recycled old ifIndex.
-            // The route reader must independently confirm absence by LUID.
-            return Ok(());
-        }
         if status != 0 {
             return Err(format!("ROUTE_INTERFACE_UNAVAILABLE: Win32 {status}."));
         }
-        let end = row
-            .Alias
-            .iter()
-            .position(|c| *c == 0)
-            .unwrap_or(row.Alias.len());
         validate_owned_interface(
             luid,
             unsafe { row.InterfaceLuid.Value },
-            &String::from_utf16_lossy(&row.Alias[..end]),
-        )
+            &wide_field(&row.Alias),
+        )?;
+        Ok(AdapterObservation {
+            identity: AdapterIdentity {
+                guid: guid_bytes(row.InterfaceGuid),
+                luid,
+                kind: row.Type,
+                description: wide_field(&row.Description),
+            },
+            index: row.InterfaceIndex,
+            media: row.MediaConnectState,
+            oper_status: row.OperStatus,
+        })
     }
     pub(super) fn find_index(alias: &str) -> Result<u32, String> {
         let wide: Vec<u16> = alias.encode_utf16().chain(Some(0)).collect();
@@ -1544,6 +1660,25 @@ mod windows {
         assert!(!ready_address(&row, 0, 42, 99, 32));
     }
 
+    fn ready_dns(interface: TunInterfacePlan, actual: &[String]) -> bool {
+        // Selected expects no tunnel DNS servers, including after reuse.
+        actual == interface.dns()
+    }
+
+    #[test]
+    fn p038_selected_rejects_residual_full_tun_dns() {
+        let mut plan = TunInterfacePlan {
+            ipv6_guard: true,
+            adapter_dns: false,
+        };
+        let previous = TUN_DNS.map(str::to_owned);
+        assert!(ready_dns(plan, &[]));
+        assert!(!ready_dns(plan, &previous));
+        plan.adapter_dns = true;
+        assert!(ready_dns(plan, &previous));
+        assert!(!ready_dns(plan, &[]));
+    }
+
     pub(super) fn ready(alias: &str, interface: TunInterfacePlan) -> Result<(u32, u64), String> {
         let index = find_index(alias)?;
         let (luid, actual) = interface_identity(index)?;
@@ -1578,7 +1713,7 @@ mod windows {
                 "TUN_IPV6_GUARD_REQUIRED: live adapter did not confirm disabled IPv6".into(),
             );
         }
-        if interface.adapter_dns && read_interface_dns(index, luid)? != interface.dns() {
+        if !ready_dns(interface, &read_interface_dns(index, luid)?) {
             return Err(format!("TUN_DNS_UNCONFIRMED: index={index}, LUID={luid}"));
         }
         Ok((index, luid))
@@ -1662,10 +1797,110 @@ mod windows {
         }
     }
 
-    pub(super) struct WindowsRoutes {
-        pub(super) path: PathBuf,
+    fn check_live_setup(state: &AppState, child: &mut Child) -> Result<(), String> {
+        check_current_operation(state)?;
+        if state
+            .stop_requested
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err("OPERATION_CANCELLED: ожидается отключение.".into());
+        }
+        if child
+            .try_wait()
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Err("TUN_INTERFACE_OWNER_EXITED: Xray exited during route setup".into());
+        }
+        Ok(())
     }
-    impl RouteBackend for WindowsRoutes {
+
+    fn route_receipt<'a>(
+        recorded: Option<&'a AdapterReceipt>,
+        published: Option<&'a AdapterReceipt>,
+        current: &AdapterObservation,
+    ) -> Result<&'a AdapterReceipt, String> {
+        // Legacy v1 did not embed a receipt. It still needs independent proof
+        // from the protected adapter record before touching an existing row.
+        let expected = recorded
+            .or(published)
+            .ok_or("ROUTE_OWNER_UNKNOWN: adapter receipt missing")?;
+        if expected.version != 1
+            || expected.pid == 0
+            || expected.created_at == 0
+            || !expected.identity.is_wintun()
+            || expected.identity != current.identity
+            || published
+                .is_some_and(|other| other != expected && other.created_at >= expected.created_at)
+        {
+            return Err("ROUTE_INTERFACE_CHANGED: adapter or Xray generation changed".into());
+        }
+        Ok(expected)
+    }
+
+    pub(super) struct WindowsRoutes<'a> {
+        pub(super) path: PathBuf,
+        pub(super) installing: Option<(&'a AppState, &'a mut Child)>,
+    }
+    impl RouteBackend for WindowsRoutes<'_> {
+        fn already_saved(&self, journal: &RouteJournal) -> bool {
+            matches!(load(self), Ok(Some(stored)) if stored == *journal)
+        }
+        fn check_install(
+            &mut self,
+            journal: &RouteJournal,
+            route: &OwnedRoute,
+        ) -> Result<(), String> {
+            let (state, child) = self
+                .installing
+                .as_mut()
+                .ok_or("ROUTE_OWNER_UNKNOWN: missing child")?;
+            let current = owned_interface(route.interface_luid)?;
+            let receipt = route_receipt(journal.adapter.as_ref(), None, &current)?;
+            verify_started_adapter(
+                &current,
+                Some(&receipt.identity),
+                (route.interface_index, route.interface_luid),
+            )?;
+            check_live_setup(state, child)
+        }
+        fn check_owner(
+            &mut self,
+            journal: &RouteJournal,
+            route: &OwnedRoute,
+            deleting: bool,
+        ) -> Result<(), String> {
+            if deleting && self.installing.is_none() && !self.already_saved(journal) {
+                return Err("ROUTE_OWNER_CHANGED: route journal replaced or unreadable".into());
+            }
+            let published =
+                load_adapter_receipt(&self.path.with_file_name("owned-tun-adapter-v1.dpapi"))?;
+            let current = owned_interface(route.interface_luid)?;
+            let receipt = route_receipt(journal.adapter.as_ref(), published.as_ref(), &current)?;
+            if let Some((_, child)) = self.installing.as_mut() {
+                // This invocation alone can undo its own creates before the
+                // unpublished child exits. Recovery never has that handle.
+                if child.id() != receipt.pid || child_created_at(child)? != receipt.created_at {
+                    return Err("ROUTE_OWNER_CHANGED: Xray generation changed".into());
+                }
+                if child
+                    .try_wait()
+                    .map_err(|error| error.to_string())?
+                    .is_some()
+                {
+                    admit_idle_adapter(&current, Some(receipt), owner_observation)?;
+                }
+            } else if deleting {
+                admit_idle_adapter(&current, Some(receipt), owner_observation)?;
+            } else {
+                verify_started_adapter(
+                    &current,
+                    Some(&receipt.identity),
+                    (current.index, route.interface_luid),
+                )?;
+            }
+            Ok(())
+        }
         fn read(&mut self, route: &OwnedRoute) -> Result<Option<OwnedRoute>, String> {
             let mut value = row(route)?;
             let status = unsafe { GetIpForwardEntry2(&mut value) };
@@ -1707,12 +1942,13 @@ mod windows {
             }
         }
     }
-    pub(super) fn backend(app: &AppHandle) -> Result<WindowsRoutes, String> {
+    pub(super) fn backend<'a>(app: &AppHandle) -> Result<WindowsRoutes<'a>, String> {
         Ok(WindowsRoutes {
             path: runtime_output_dir(app)?.join("owned-tun-routes-v1.dpapi"),
+            installing: None,
         })
     }
-    pub(super) fn load(backend: &WindowsRoutes) -> Result<Option<RouteJournal>, String> {
+    pub(super) fn load(backend: &WindowsRoutes<'_>) -> Result<Option<RouteJournal>, String> {
         let Some(encrypted) = crate::compat_storage::read_state_file(&backend.path, 32768)
             .map_err(|error| format!("ROUTE_JOURNAL_READ_FAILED: original preserved: {error}"))?
         else {
@@ -1723,15 +1959,19 @@ mod windows {
             serde_json::from_str(&text).map_err(|_| "Route journal corrupt".to_string())?;
         if journal.version != 1
             || journal.entries.len() > 4
-            || journal.entries.iter().any(|e| !valid_owned_route(&e.route))
+            || journal.entries.iter().enumerate().any(|(i, e)| {
+                !valid_owned_route(&e.route)
+                    || e.route.interface_luid != journal.entries[0].route.interface_luid
+                    || journal.entries[..i]
+                        .iter()
+                        .any(|prior| prior.route.destination == e.route.destination)
+            })
         {
             return Err("Route journal invalid".into());
         }
         verify_previous_owner(&journal, owner_observation)?;
-        // Lookup by the stored LUID, never by a stale/recycled index.
-        for entry in &journal.entries {
-            verify_owned_interface(entry.route.interface_luid)?;
-        }
+        // Check the adapter only for existing rows. A disappearing Wintun
+        // must not prevent retirement of independently confirmed absences.
         Ok(Some(journal))
     }
     pub(super) fn cleanup(app: &AppHandle) -> Result<(), String> {
@@ -1746,10 +1986,16 @@ mod windows {
         interface_name: &str,
         interface: TunInterfacePlan,
         expected_adapter: Option<&AdapterIdentity>,
+        child: &mut Child,
     ) -> Result<AdapterIdentity, String> {
-        cleanup(app)?;
+        let state = app.state::<AppState>();
+        let mut backend = backend(app)?;
+        if load(&backend)?.is_some() {
+            return Err("ROUTE_JOURNAL_PENDING: previous cleanup unconfirmed".into());
+        }
         let deadline = Instant::now() + Duration::from_secs(6);
         let (index, luid) = loop {
+            check_live_setup(&state, child)?;
             match ready(interface_name, interface) {
                 Ok(value) => break value,
                 Err(error) if Instant::now() >= deadline => return Err(error),
@@ -1769,9 +2015,9 @@ mod windows {
                 protocol: 3,
             })
             .collect::<Vec<_>>();
-        let mut backend = backend(app)?;
         let mut journal = RouteJournal {
             version: 1,
+            adapter: Some(live_receipt(adapter.clone(), child)?),
             owner_pid: std::process::id(),
             owner_created_at: Some(
                 process_created_at(unsafe { GetCurrentProcess() }).map_err(|code| {
@@ -1780,6 +2026,7 @@ mod windows {
             ),
             entries: Vec::new(),
         };
+        backend.installing = Some((&state, child));
         install_routes_with_rollback(&mut backend, &mut journal, &routes)?;
         Ok(adapter)
     }
@@ -1813,12 +2060,25 @@ mod windows {
             .stderr(Stdio::null());
         hide_child_console(&mut command);
         let mut child = OwnedXrayProcess::attach(command.spawn().unwrap()).unwrap();
+        let state = AppState::default();
+        check_live_setup(&state, &mut child).unwrap();
+        state
+            .stop_requested
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(check_live_setup(&state, &mut child)
+            .unwrap_err()
+            .starts_with("OPERATION_CANCELLED"));
+        state
+            .stop_requested
+            .store(false, std::sync::atomic::Ordering::Release);
         let mut backend = WindowsRoutes {
             path: root.join("owned-tun-routes-v1.dpapi"),
+            installing: None,
         };
         backend
             .save(&RouteJournal {
                 version: 1,
+                adapter: None,
                 owner_pid: child.id(),
                 owner_created_at: None,
                 entries: vec![],
@@ -1833,6 +2093,7 @@ mod windows {
         let actual = process_created_at(handle.0).unwrap();
         let mut journal = RouteJournal {
             version: 1,
+            adapter: None,
             owner_pid: child.id(),
             owner_created_at: Some(actual),
             entries: vec![],
@@ -1851,6 +2112,9 @@ mod windows {
         );
         drop(handle);
         assert!(terminate_child_with_timeout(&mut child, Duration::from_secs(2)).is_some());
+        assert!(check_live_setup(&state, &mut child)
+            .unwrap_err()
+            .starts_with("TUN_INTERFACE_OWNER_EXITED"));
         assert!(load(&backend).unwrap().unwrap().entries.is_empty());
         drop(child);
         backend.clear().unwrap();
@@ -1861,6 +2125,7 @@ mod windows {
     fn uncertain_previous_owner_preserves_the_journal_and_distinguishes_win32_errors() {
         let mut journal = RouteJournal {
             version: 1,
+            adapter: None,
             owner_pid: u32::MAX,
             owner_created_at: Some(42),
             entries: vec![],
@@ -1891,6 +2156,7 @@ mod windows {
         let actual = process_created_at(unsafe { GetCurrentProcess() }).unwrap();
         let mut journal = RouteJournal {
             version: 1,
+            adapter: None,
             owner_pid: std::process::id(),
             owner_created_at: None,
             entries: vec![],
@@ -1917,6 +2183,7 @@ mod windows {
         let linked = root.join("owned-tun-routes-v1.dpapi");
         let journal = RouteJournal {
             version: 1,
+            adapter: None,
             owner_pid: std::process::id(),
             owner_created_at: None,
             entries: vec![],
@@ -1926,6 +2193,7 @@ mod windows {
         fs::hard_link(&original, &linked).unwrap();
         let result = load(&WindowsRoutes {
             path: linked.clone(),
+            installing: None,
         });
         let preserved = fs::read_to_string(&original).unwrap();
         fs::remove_file(linked).unwrap();
@@ -1947,10 +2215,12 @@ mod windows {
         fs::create_dir(&root).unwrap();
         let backend = WindowsRoutes {
             path: root.join("owned-tun-routes-v1.dpapi"),
+            installing: None,
         };
         assert!(load(&backend).unwrap().is_none());
         let journal = RouteJournal {
             version: 1,
+            adapter: None,
             owner_pid: std::process::id(),
             owner_created_at: Some(process_created_at(unsafe { GetCurrentProcess() }).unwrap()),
             entries: vec![],
@@ -1997,14 +2267,15 @@ pub(crate) fn configure_tun_routes(
     interface_name: &str,
     interface: TunInterfacePlan,
     expected_adapter: Option<&AdapterIdentity>,
+    child: &mut OwnedXrayProcess,
 ) -> Result<AdapterIdentity, String> {
     #[cfg(target_os = "windows")]
     {
-        windows::configure(app, interface_name, interface, expected_adapter)
+        windows::configure(app, interface_name, interface, expected_adapter, child)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (app, interface_name, interface, expected_adapter);
+        let _ = (app, interface_name, interface, expected_adapter, child);
         Err("Windows TUN only".into())
     }
 }
@@ -2056,6 +2327,33 @@ pub(crate) fn record_owned_tun_adapter(
     }
 }
 
+pub(crate) fn reconfirm_tun_runtime(
+    app: &AppHandle,
+    runtime: &mut ManagedCore,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let interface = runtime
+            .tun_interface_plan
+            .ok_or("TUN_INTERFACE_PLAN_MISSING")?;
+        let adapter = windows::published_adapter(app, &runtime.child)?;
+        confirm_tun_routes_ready(app, interface, &adapter)?;
+        confirm_tun_physical_binding(
+            runtime.physical_binding.as_ref(),
+            current_physical_binding(),
+        )?;
+        if !runtime_listeners_ready(&mut runtime.child)? {
+            return Err("XRAY_CONNECT_LISTENERS_LOST".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, runtime);
+        Err("Windows TUN only".into())
+    }
+}
+
 pub(crate) fn confirm_tun_routes_ready(
     app: &AppHandle,
     interface: TunInterfacePlan,
@@ -2063,7 +2361,7 @@ pub(crate) fn confirm_tun_routes_ready(
 ) -> Result<(), String> {
     let (status, routes) = owned_route_summary(app);
     #[cfg(target_os = "windows")]
-    if status == "confirmed" && complete_tun_route_set(&routes, interface) {
+    if tun_routes_confirmed(&status, &routes, Some(interface)) {
         let (index, luid) = windows::ready(TUN_INTERFACE_NAME, interface)?;
         if routes[0].interface_luid != luid {
             return Err("TUN_ROUTES_NOT_READY: adapter generation changed".into());
@@ -2084,6 +2382,14 @@ pub(crate) fn confirm_tun_routes_ready(
     ))
 }
 
+pub(crate) fn tun_routes_confirmed(
+    status: &str,
+    routes: &[OwnedRoute],
+    interface: Option<TunInterfacePlan>,
+) -> bool {
+    status == "confirmed" && interface.is_some_and(|plan| complete_tun_route_set(routes, plan))
+}
+
 fn complete_tun_route_set(routes: &[OwnedRoute], interface: TunInterfacePlan) -> bool {
     let destinations = tun_destinations(interface);
     routes.len() == destinations.len()
@@ -2096,12 +2402,18 @@ fn complete_tun_route_set(routes: &[OwnedRoute], interface: TunInterfacePlan) ->
 }
 
 fn route_journal_status(backend: &mut impl RouteBackend, journal: &RouteJournal) -> &'static str {
-    if journal.entries.iter().any(|entry| !entry.applied) {
+    if journal.entries.is_empty() || journal.entries.iter().any(|entry| !entry.applied) {
         return "unconfirmed";
     }
-    for entry in &journal.entries {
+    for (index, entry) in journal.entries.iter().enumerate() {
         match backend.read(&entry.route) {
-            Ok(Some(route)) if same_owned_route(&entry.route, &route) => {}
+            Ok(Some(route)) if same_owned_route(&entry.route, &route) => {
+                // load() rejects mixed LUIDs. Read the protected adapter
+                // receipt once per observation rather than once per prefix.
+                if index == 0 && backend.check_owner(journal, &route, false).is_err() {
+                    return "unavailable";
+                }
+            }
             Ok(None) => return "missing",
             Ok(Some(_)) => return "changed",
             Err(_) => return "unavailable",
@@ -2118,6 +2430,7 @@ pub(crate) fn owned_route_summary(app: &AppHandle) -> (String, Vec<OwnedRoute>) 
         };
         let mut query = windows::WindowsRoutes {
             path: root.join("owned-tun-routes-v1.dpapi"),
+            installing: None,
         };
         match windows::load(&query) {
             Ok(None) => ("none".into(), vec![]),
@@ -2147,6 +2460,8 @@ mod tests {
         journal: Option<RouteJournal>,
         creates: usize,
         deletes: usize,
+        checks: usize,
+        cancel_on: Option<usize>,
         fail_create: Option<usize>,
         fail_save: bool,
         fail_delete: bool,
@@ -2159,6 +2474,13 @@ mod tests {
         clears: usize,
     }
     impl RouteBackend for Fake {
+        fn check_install(&mut self, _: &RouteJournal, _: &OwnedRoute) -> Result<(), String> {
+            self.checks += 1;
+            if self.cancel_on == Some(self.checks) {
+                return Err("OPERATION_CANCELLED".into());
+            }
+            Ok(())
+        }
         fn read(&mut self, route: &OwnedRoute) -> Result<Option<OwnedRoute>, String> {
             self.reads += 1;
             if self.fail_read_on == Some(self.reads) {
@@ -2217,10 +2539,13 @@ mod tests {
     #[cfg(windows)]
     struct DiskFake {
         state: Fake,
-        disk: windows::WindowsRoutes,
+        disk: windows::WindowsRoutes<'static>,
     }
     #[cfg(windows)]
     impl RouteBackend for DiskFake {
+        fn already_saved(&self, journal: &RouteJournal) -> bool {
+            disk_snapshot(self) == *journal
+        }
         fn read(&mut self, r: &OwnedRoute) -> Result<Option<OwnedRoute>, String> {
             self.state.read(r)
         }
@@ -2256,6 +2581,7 @@ mod tests {
             state: Fake::default(),
             disk: windows::WindowsRoutes {
                 path: root.join("owned-tun-routes-v1.dpapi"),
+                installing: None,
             },
         };
         (root, backend, guards)
@@ -2407,6 +2733,29 @@ mod tests {
     }
     #[test]
     #[cfg(windows)]
+    fn p038_confirmation_write_failure_rolls_back_before_dropping_live_proof() {
+        let (root, mut backend, guards) = disk_fixture();
+        backend.state.fail_save_from = Some(2);
+        let error = install_routes_with_rollback(&mut backend, &mut journal(), &[route("0.0.0.0")])
+            .unwrap_err();
+        let mut recovered = disk_snapshot(&backend);
+        assert!(!recovered.entries[0].applied);
+        let remaining = backend.state.routes.clone();
+        let deletes = backend.state.deletes;
+        backend.state = Fake {
+            routes: remaining.clone(),
+            ..Fake::default()
+        };
+        let retry = cleanup_routes(&mut backend, &mut recovered);
+        finish_disk(root, backend, guards);
+        assert!(remaining.is_empty(), "live Create proof lost on return");
+        assert_eq!(deletes, 1);
+        assert!(error.starts_with("ROUTE_ROLLBACK_JOURNAL_PENDING:"));
+        assert!(retry.is_ok());
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn confirmation_save_failure_and_failed_delete_retain_proof_for_retry() {
         let (root, mut backend, guards) = disk_fixture();
         backend.state.fail_save_from = Some(2);
@@ -2420,6 +2769,12 @@ mod tests {
         assert_eq!(backend.state.routes.len(), 1);
         backend.state.fail_delete = false;
         backend.state.fail_save_from = None;
+        // A fresh caller cannot inherit the in-memory proof of Create.
+        let mut restarted = disk_snapshot(&backend);
+        assert!(cleanup_routes(&mut backend, &mut restarted)
+            .unwrap_err()
+            .starts_with("ROUTE_OWNER_CHANGED"));
+        assert_eq!(backend.state.deletes, 0);
         cleanup_routes(&mut backend, &mut j).unwrap();
         assert!(backend.state.routes.is_empty());
         finish_disk(root, backend, guards);
@@ -2453,6 +2808,8 @@ mod tests {
         let owned = route("0.0.0.0");
         let journal = RouteJournal {
             version: 1,
+            #[cfg(windows)]
+            adapter: None,
             owner_pid: std::process::id(),
             owner_created_at: None,
             entries: vec![RouteEntry {
@@ -2481,6 +2838,8 @@ mod tests {
     fn journal() -> RouteJournal {
         RouteJournal {
             version: 1,
+            #[cfg(windows)]
+            adapter: None,
             owner_pid: 1,
             owner_created_at: None,
             entries: vec![],
@@ -2509,13 +2868,9 @@ mod tests {
         // The durable intent alone is still insufficient after a crash. The
         // live process, however, observed Create succeed and can roll it back.
         assert!(!f.journal.as_ref().unwrap().entries[0].applied);
-        f.routes[0].metric = 99;
-        assert!(cleanup_routes(&mut f, &mut j)
-            .unwrap_err()
-            .starts_with("ROUTE_OWNER_CHANGED"));
-        assert_eq!(f.deletes, 0);
-        f.routes[0].metric = 6;
+        assert!(j.entries[0].applied);
         cleanup_routes(&mut f, &mut j).unwrap();
+        assert_eq!(f.deletes, 1);
         assert!(f.routes.is_empty());
         assert!(f.journal.is_none());
     }
@@ -2547,6 +2902,93 @@ mod tests {
         assert!(f.routes.is_empty());
         assert!(f.journal.is_none());
     }
+    #[test]
+    fn p038_cancellation_before_and_after_each_create_rolls_back_only_live_proof() {
+        for cancel in 1..=6 {
+            let mut f = Fake {
+                cancel_on: Some(cancel),
+                ..Fake::default()
+            };
+            let mut j = journal();
+            let error = install_routes_with_rollback(
+                &mut f,
+                &mut j,
+                &[route("0.0.0.0"), route("128.0.0.0")],
+            )
+            .unwrap_err();
+            assert!(error.contains("OPERATION_CANCELLED"));
+            assert_eq!(f.creates, cancel / 3);
+            assert_eq!(f.deletes, f.creates);
+            assert!(f.routes.is_empty() && j.entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn p038_absent_route_and_failed_trim_cannot_delete_a_foreign_recreation() {
+        let mut f = Fake::default();
+        let mut j = journal();
+        let own = route("0.0.0.0");
+        install_routes(&mut f, &mut j, std::slice::from_ref(&own)).unwrap();
+        f.routes.clear();
+        f.fail_save_on = Some(f.saves + 1);
+        assert!(cleanup_routes(&mut f, &mut j).is_err());
+        f.routes.push(own.clone());
+        if let Some(mut recovered) = f.journal.clone() {
+            let _ = cleanup_routes(&mut f, &mut recovered);
+        }
+        assert_eq!(f.deletes, 0);
+        assert_eq!(f.routes, vec![own]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn p038_changed_metric_revokes_delete_across_journal_reload() {
+        for fail_first_save in [false, true] {
+            let (root, mut backend, guards) = disk_fixture();
+            let mut j = journal();
+            let original = route("0.0.0.0");
+            install_routes(&mut backend, &mut j, std::slice::from_ref(&original)).unwrap();
+            backend.state.routes[0].metric = 99;
+            backend.state.fail_save_on = fail_first_save.then_some(backend.state.saves + 1);
+            assert!(cleanup_routes(&mut backend, &mut j)
+                .unwrap_err()
+                .starts_with("ROUTE_OWNER_CHANGED"));
+            assert_eq!(backend.state.deletes, 0);
+
+            let mut recovered = disk_snapshot(&backend);
+            backend.state = Fake {
+                routes: vec![original.clone()],
+                ..Fake::default()
+            };
+            let retry = cleanup_routes(&mut backend, &mut recovered);
+            let deletes = backend.state.deletes;
+            let remaining = std::mem::take(&mut backend.state.routes);
+            cleanup_routes(&mut backend, &mut recovered).unwrap();
+            assert!(!backend.disk.path.exists());
+            finish_disk(root, backend, guards);
+            assert_eq!(deletes, 0, "the old tuple no longer identifies our route");
+            assert_eq!(remaining, vec![original]);
+            assert!(retry.unwrap_err().starts_with("ROUTE_OWNER_CHANGED"));
+        }
+    }
+
+    #[test]
+    fn p038_foreign_row_does_not_strand_other_confirmed_routes() {
+        let mut f = Fake::default();
+        let mut j = journal();
+        install_routes(&mut f, &mut j, &[route("0.0.0.0"), route("128.0.0.0")]).unwrap();
+        f.routes[1].metric = 99;
+        let foreign = f.routes[1].clone();
+        assert!(cleanup_routes(&mut f, &mut j)
+            .unwrap_err()
+            .starts_with("ROUTE_OWNER_CHANGED"));
+        assert_eq!(f.routes, vec![foreign]);
+        let recovered = f.journal.clone().unwrap();
+        assert_eq!(recovered.entries.len(), 1);
+        assert_eq!(recovered.entries[0].route, route("128.0.0.0"));
+        assert!(!recovered.entries[0].applied);
+    }
+
     #[test]
     fn tun026_delete_readback_failure_cannot_delete_a_foreign_recreation() {
         let mut f = Fake::default();
@@ -2597,6 +3039,11 @@ mod tests {
             .starts_with("ROUTE_OWNER_CHANGED"));
         assert_eq!(f.deletes, 0);
         f.routes[0].protocol = 3;
+        assert!(cleanup_routes(&mut f, &mut j)
+            .unwrap_err()
+            .starts_with("ROUTE_OWNER_CHANGED"));
+        assert_eq!(f.deletes, 0);
+        f.routes.clear();
         cleanup_routes(&mut f, &mut j).unwrap();
         assert!(f.routes.is_empty());
         assert!(f.journal.is_none());
@@ -2645,6 +3092,14 @@ mod tests {
             adapter_dns: true,
         };
         assert!(complete_tun_route_set(&routes, interface));
+        assert!(tun_routes_confirmed("confirmed", &routes, Some(interface)));
+        assert!(!tun_routes_confirmed(
+            "confirmed",
+            &routes[..3],
+            Some(interface)
+        ));
+        assert!(!tun_routes_confirmed("missing", &routes, Some(interface)));
+        assert!(!tun_routes_confirmed("confirmed", &routes, None));
         assert!(!complete_tun_route_set(&routes[..3], interface));
         routes[2].interface_luid += 1;
         assert!(!complete_tun_route_set(&routes, interface));

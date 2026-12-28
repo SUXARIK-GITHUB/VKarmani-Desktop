@@ -134,6 +134,10 @@ pub(crate) fn refresh_tray_menu(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+    if let Some(code) = proxy_transaction::proxy_recovery_entry() {
+        std::process::exit(code);
+    }
     let context = tauri::generate_context!();
     if let Err(error) = validate_local_test_config(context.config()) {
         eprintln!("{error}");

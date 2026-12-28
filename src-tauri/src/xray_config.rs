@@ -451,6 +451,20 @@ fn build_from_full_xray_config_template(
         .map(ToString::to_string)
         .unwrap_or_else(|| own("api"));
     let mut outbounds = config.get("outbounds")?.as_array()?.clone();
+    // Independent nodes can be untagged. Match the exact imported outbound
+    // before physical binding changes it, without rewriting another node's tag.
+    let target = if template.profile_kind.as_deref() == Some("node") {
+        outbounds
+            .iter_mut()
+            .find(|item| **item == template.outbound)?
+    } else {
+        outbounds.first_mut()?
+    };
+    let default_tag = outbound_tag(target).unwrap_or_else(|| {
+        let tag = own("default");
+        target["tag"] = json!(tag);
+        tag
+    });
     // Imported transport/mux/policy settings are not performance-tuned away.
     // TUN alone binds sockets to the observed physical address to prevent loops.
     apply_send_through_to_proxy_outbounds(&mut outbounds, send_through_ip);
@@ -460,18 +474,6 @@ fn build_from_full_xray_config_template(
                 set_client_owned_xray_field(outbound.as_object_mut()?, "sendThrough", json!(ip));
             }
         }
-    }
-    let default_tag = if template.profile_kind.as_deref() == Some("node") {
-        template.primary_outbound_tag.clone()
-    } else {
-        outbounds.first().and_then(outbound_tag)
-    }
-    .unwrap_or_else(|| own("default"));
-    if outbounds
-        .first()
-        .is_some_and(|item| outbound_tag(item).is_none())
-    {
-        outbounds[0]["tag"] = json!(default_tag);
     }
     direct_outbound["tag"] = json!(own("direct"));
     block_outbound["tag"] = json!(own("block"));
@@ -598,10 +600,18 @@ fn build_from_full_xray_config_template(
     let map = config.as_object_mut()?;
     set_client_owned_xray_field(map, "inbounds", json!(inbounds));
     set_client_owned_xray_field(map, "outbounds", json!(outbounds));
+    let has_domain_strategy = map.iter().any(|(section, value)| {
+        xray_json_field_matches(section, "routing")
+            && value.as_object().is_some_and(|routing| {
+                routing
+                    .keys()
+                    .any(|key| xray_json_field_matches(key, "domainStrategy"))
+            })
+    });
     let routing = map.entry("routing").or_insert(json!({})).as_object_mut()?;
-    routing
-        .entry("domainStrategy")
-        .or_insert(json!(domain_strategy));
+    if !has_domain_strategy {
+        routing.insert("domainStrategy".into(), json!(domain_strategy));
+    }
     set_client_owned_xray_field(routing, "rules", json!(adapter_rules));
     // Client-owned listeners and log sinks are explicit runtime adapter boundaries.
     let log = map.entry("log").or_insert(json!({})).as_object_mut()?;
@@ -1038,13 +1048,6 @@ pub(crate) fn build_xray_config_with_plan(
             "ruleTag": "tun-private-direct"
         }));
 
-        routing_rules.push(json!({
-            "inboundTag": ["tun-in"],
-            "domain": ["domain:localhost", "full:localhost", "keyword:.local"],
-            "outboundTag": "direct",
-            "ruleTag": "tun-local-domain-direct"
-        }));
-
         if !plan.direct_process_matches.is_empty() {
             routing_rules.push(json!({"inboundTag":["tun-in"],"process":plan.direct_process_matches,"outboundTag":"direct","ruleTag":"tun-explicit-direct-processes"}));
         }
@@ -1070,11 +1073,9 @@ pub(crate) fn build_xray_config_with_plan(
         routing_rules.push(json!({"inboundTag":["tun-in"],"outboundTag":if plan.default_vpn {"proxy"} else {"direct"},"ruleTag":if plan.default_vpn {"tun-all-vpn"} else {"tun-unselected-direct"}}));
     }
 
-    let domain_strategy = if network_mode == "tun" {
-        "IPOnDemand"
-    } else {
-        "AsIs"
-    };
+    // TUN supplies the packet's destination IP. A sniffed Host/SNI, including
+    // localhost or *.local, must not grant DIRECT or replace that IP via DNS.
+    let domain_strategy = "AsIs";
 
     let direct_outbound = if let Some(ip) = send_through_ip {
         json!({
@@ -1193,6 +1194,17 @@ pub(crate) fn extract_outbound_address_and_port(
 ) -> (Option<String>, u16) {
     let default_port = 443_u16;
     let settings = template.outbound.get("settings");
+
+    // Xray's Hysteria v2 client uses one flat endpoint, not vnext/servers.
+    if template.outbound["protocol"] == "hysteria" {
+        let server = &template.outbound["settings"];
+        if template.protocol == "hysteria2" && server["version"] == 2 {
+            if let Some(port) = value_as_valid_port(&server["port"]) {
+                return (value_string_field(server, "address"), port);
+            }
+        }
+        return (None, default_port);
+    }
 
     if let Some(vnext) = settings
         .and_then(|value| value.get("vnext"))
@@ -1731,6 +1743,175 @@ mod fragment_compat_tests {
                 .unwrap();
             assert!(error.contains("realitySettings.spiderX"));
             assert!(!error.contains("private"));
+        }
+    }
+
+    #[test]
+    fn tun_ip_rules_use_the_original_destination_with_route_only_sniffing() {
+        let mut input = template(fixture());
+        for full in [true, false] {
+            if !full {
+                input.full_config = None;
+            }
+            let (runtime, _, _) =
+                build_xray_config(&input, "tun", "ipv4", None, &[], None, None).unwrap();
+            let tun = runtime["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|inbound| inbound["protocol"] == "tun")
+                .unwrap();
+            assert_eq!(tun["sniffing"]["routeOnly"], true);
+            assert_eq!(runtime["routing"]["domainStrategy"], "AsIs");
+        }
+    }
+
+    #[test]
+    fn tun_local_bypass_requires_local_ip_not_a_sniffed_host() {
+        let input = template(fixture());
+        let exclusions = RoutingExclusionSettingsPayload {
+            enabled: true,
+            domains: vec!["allowed.example".into()],
+            ips: vec!["192.0.2.23".into()],
+            ..Default::default()
+        };
+        for policy in ["all", "selected", "exclude"] {
+            let entries = [SplitTunnelEntryPayload {
+                kind: "app".into(),
+                value: "synthetic.exe".into(),
+                enabled: true,
+                policy: (policy == "exclude").then(|| "DIRECT".into()),
+            }];
+            let plan = build_split_tunnel_rule_plan_for_mode(&entries, policy).unwrap();
+            let (runtime, _, _) = build_xray_config_with_plan(
+                &input,
+                "tun",
+                "ipv4",
+                None,
+                Some(plan),
+                Some(&exclusions),
+                None,
+            )
+            .unwrap();
+            let rules = runtime["routing"]["rules"].as_array().unwrap();
+            let tun_rules: Vec<_> = rules
+                .iter()
+                .filter(|rule| {
+                    rule["inboundTag"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tag| tag == "__vkarmani.tun-in")
+                })
+                .collect();
+            let bypass = tun_rules
+                .iter()
+                .find(|rule| rule["ruleTag"] == "tun-private-direct")
+                .unwrap();
+            assert_eq!(bypass["outboundTag"], "__vkarmani.direct");
+            let private = bypass["ip"].as_array().unwrap();
+            for cidr in ["127.0.0.0/8", "192.168.0.0/16", "::1/128"] {
+                assert!(private.contains(&json!(cidr)));
+            }
+            assert!(tun_rules
+                .iter()
+                .any(|rule| rule["ip"] == json!(["192.0.2.23"])));
+            // Even a genuine *.local Host/SNI does not prove that the IP is local.
+            let domains: Vec<_> = tun_rules
+                .iter()
+                .filter_map(|rule| rule.get("domain"))
+                .collect();
+            assert_eq!(domains, vec![&json!(["domain:allowed.example"])]);
+        }
+    }
+
+    #[test]
+    fn provider_domain_strategy_survives_case_insensitive_xray_decoding() {
+        for key in ["routing", "Routing"] {
+            let mut source = fixture();
+            source[key]["DOMAINSTRATEGY"] = json!("IPIfNonMatch");
+            let input = template(source);
+            for mode in ["proxy", "tun"] {
+                let (runtime, _, _) =
+                    build_xray_config(&input, mode, "ipv4", None, &[], None, None).unwrap();
+                assert_eq!(runtime[key]["DOMAINSTRATEGY"], "IPIfNonMatch");
+                assert!(runtime["routing"].get("domainStrategy").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn hysteria2_tun_endpoint_uses_the_xray_v2_server_fields() {
+        let mut input = template(json!({"outbounds":[{
+            "protocol":"hysteria", "settings":{"version":2, "address":"hy.example.invalid", "port":8443}
+        }]}));
+        input.protocol = "hysteria2".into();
+        input.primary_outbound_tag = None;
+        validate_runtime_template(&input).unwrap();
+        assert_eq!(
+            extract_outbound_address_and_port(&input),
+            (Some("hy.example.invalid".into()), 8443)
+        );
+        input.full_config = None;
+        input.outbound["settings"]["port"] = json!(0);
+        assert_eq!(extract_outbound_address_and_port(&input).0, None);
+        input.outbound["settings"]["port"] = json!(8443);
+        input.outbound["settings"]["version"] = json!(1);
+        assert_eq!(extract_outbound_address_and_port(&input).0, None);
+        input.outbound["settings"]["version"] = json!(2);
+        input.outbound["protocol"] = json!("vless");
+        assert_eq!(extract_outbound_address_and_port(&input).0, None);
+    }
+
+    #[test]
+    fn independent_nodes_with_missing_tags_use_only_the_selected_outbound() {
+        for (first, second) in [(None, None), (None, Some("b")), (Some("a"), None)] {
+            let mut source = fixture();
+            source["routing"] = json!({"rules":[]});
+            source["outbounds"].as_array_mut().unwrap().truncate(2);
+            for (outbound, tag) in source["outbounds"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .zip([first, second])
+            {
+                if let Some(tag) = tag {
+                    outbound["tag"] = json!(tag);
+                } else {
+                    outbound.as_object_mut().unwrap().remove("tag");
+                }
+            }
+            let mut input = template(source.clone());
+            input.profile_kind = Some("node".into());
+            for selected in [0, 1, 0] {
+                input.outbound = source["outbounds"][selected].clone();
+                input.primary_outbound_tag = outbound_tag(&input.outbound);
+                validate_runtime_template(&input).unwrap();
+                for (mode, bind) in [("proxy", None), ("tun", Some("192.0.2.20"))] {
+                    let (runtime, _, _) =
+                        build_xray_config(&input, mode, "ipv4", bind, &[], None, None).unwrap();
+                    let fallback = runtime["routing"]["rules"]
+                        .as_array()
+                        .unwrap()
+                        .last()
+                        .unwrap();
+                    let target = &fallback["outboundTag"];
+                    let outbounds = runtime["outbounds"].as_array().unwrap();
+                    assert_eq!(&outbounds[selected]["tag"], target);
+                    assert_eq!(
+                        outbounds
+                            .iter()
+                            .filter(|outbound| &outbound["tag"] == target)
+                            .count(),
+                        1
+                    );
+                    assert_eq!(outbounds[selected]["settings"], input.outbound["settings"]);
+                    assert_eq!(outbounds[selected]["sendThrough"].as_str(), bind);
+                    assert_eq!(input.full_config.as_ref(), Some(&source));
+                }
+            }
+            input.outbound["settings"]["vnext"][0]["port"] = json!(9443);
+            assert!(build_xray_config(&input, "tun", "ipv4", None, &[], None, None).is_err());
         }
     }
 

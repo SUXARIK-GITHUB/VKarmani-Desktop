@@ -1,5 +1,12 @@
 use super::*;
 
+#[cfg(all(windows, feature = "proxy-recovery-trial"))]
+mod trial;
+#[cfg(all(windows, feature = "proxy-recovery-trial"))]
+pub(crate) use trial::proxy_recovery_entry;
+
+const JOURNAL_FILE: &str = "system-proxy-ownership-v2.dpapi";
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ProxySettings {
     pub(crate) flags: u32,
@@ -8,6 +15,32 @@ pub(crate) struct ProxySettings {
     pub(crate) pac: String,
 }
 impl ProxySettings {
+    fn restorable(&self) -> bool {
+        self.flags <= 15
+            && [&self.server, &self.bypass, &self.pac].iter().all(|text| {
+                !text.contains('\0') && text.len() <= 65536 && text.encode_utf16().count() < 32768
+            })
+    }
+
+    // Alternate bypass/PAC values on an enabled local endpoint do not turn
+    // a dead listener into a usable recovery snapshot. Parsing is local.
+    fn points_to_runtime(&self) -> bool {
+        self.flags & 2 != 0
+            && self.server.split(';').any(|entry| {
+                let endpoint = entry.split_once('=').map_or(entry, |(_, host)| host).trim();
+                let host = endpoint
+                    .split_once("://")
+                    .map_or(endpoint, |(_, host)| host);
+                reqwest::Url::parse(&format!("http://{host}")).is_ok_and(|url| {
+                    matches!(url.port(), Some(HTTP_PORT | SOCKS_PORT | XRAY_API_PORT))
+                        && matches!(
+                            url.host_str(),
+                            Some("127.0.0.1" | "[::1]" | "localhost" | "localhost.")
+                        )
+                })
+            })
+    }
+
     fn owned_target() -> Self {
         Self {
             flags: 3,
@@ -49,33 +82,90 @@ pub(crate) struct ProxyJournal {
     original: ProxySettings,
     target: ProxySettings,
     applied: bool,
+    // No setter is authorized while awaiting READY or after cancellation.
+    // Old v2 records had no such phase and remain recoverable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unarmed: bool,
+    #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trial: Option<trial::Binding>,
 }
 trait ProxyBackend {
     fn read(&mut self) -> Result<ProxySettings, String>;
     fn write(&mut self, settings: &ProxySettings) -> Result<(), String>;
+    fn notify(&mut self) -> Result<(), String>;
     fn save(&mut self, journal: &ProxyJournal) -> Result<(), String>;
+    fn saved(&self) -> Result<Option<ProxyJournal>, String>;
     fn clear(&mut self) -> Result<(), String>;
+    #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+    fn bind(&mut self, _journal: &mut ProxyJournal) -> Result<(), String> {
+        Ok(())
+    }
+    #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+    fn arm(&mut self, _journal: &ProxyJournal) -> Result<(), String> {
+        Ok(())
+    }
+    #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+    fn check(&self, _journal: &ProxyJournal) -> Result<(), String> {
+        Ok(())
+    }
+}
+fn require_journal(
+    backend: &impl ProxyBackend,
+    expected: Option<&ProxyJournal>,
+) -> Result<(), String> {
+    if backend.saved()?.as_ref() != expected {
+        return Err("PROXY_OWNERSHIP_CHANGED: proxy journal changed".into());
+    }
+    Ok(())
 }
 fn restore_transaction(
     backend: &mut impl ProxyBackend,
     journal: &ProxyJournal,
 ) -> Result<Option<ProxySettings>, String> {
+    restore_checked(backend, journal, false)
+}
+fn restore_checked(
+    backend: &mut impl ProxyBackend,
+    journal: &ProxyJournal,
+    failed_setter: bool,
+) -> Result<Option<ProxySettings>, String> {
     ensure_previous_owner_inactive(journal.owner_pid)?;
+    require_journal(backend, Some(journal))?;
     let current = backend.read()?;
-    if current == journal.original {
-        backend.clear()?;
-        return Ok(Some(current));
+    let mut pending = journal.clone();
+    if current != journal.original {
+        // A mixture is attributable only to the setter that just failed.
+        // A retained prepared record alone cannot prove field ownership.
+        if journal.unarmed
+            || (current != journal.target
+                && (!failed_setter
+                    || journal.applied
+                    || !current.can_rollback_partial(&journal.original, &journal.target)))
+        {
+            return Err("PROXY_OWNERSHIP_CHANGED: Windows proxy изменён другим владельцем. Его настройки сохранены; backup оставлен для проверки.".into());
+        }
+        if journal.applied {
+            require_journal(backend, Some(journal))?;
+            pending.applied = false;
+            if let Err(error) = backend.save(&pending) {
+                // An unchanged durable v2 snapshot also suffices on a full
+                // disk. Never substitute a missing or superseded record.
+                pending = match backend.saved()? {
+                    Some(saved) if saved == *journal || saved == pending => saved,
+                    _ => return Err(error),
+                };
+            }
+        }
+        require_journal(backend, Some(&pending))?;
+        if backend.read()? != current {
+            return Err("PROXY_OWNERSHIP_CHANGED: restore cancelled before write".into());
+        }
+        backend.write(&journal.original)?;
     }
-    if current != journal.target
-        && (journal.applied || !current.can_rollback_partial(&journal.original, &journal.target))
-    {
-        return Err("PROXY_OWNERSHIP_CHANGED: Windows proxy изменён другим владельцем. Его настройки сохранены; backup оставлен для проверки.".into());
-    }
-    backend.save(&ProxyJournal {
-        applied: false,
-        ..journal.clone()
-    })?;
-    backend.write(&journal.original)?;
+    // An earlier attempt may have restored every value but failed either
+    // notification. The durable record remains authoritative until both pass.
+    backend.notify()?;
     let restored = backend.read()?;
     if restored != journal.original {
         return Err(
@@ -83,29 +173,93 @@ fn restore_transaction(
                 .into(),
         );
     }
+    require_journal(backend, Some(&pending))?;
     backend.clear()?;
     Ok(Some(restored))
 }
+
+fn claim_journal(
+    backend: &mut impl ProxyBackend,
+    journal: &mut ProxyJournal,
+    previous: Option<&ProxyJournal>,
+) -> Result<(), String> {
+    journal.owner_pid = std::process::id();
+    #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+    backend.bind(journal)?;
+    require_journal(backend, previous)?;
+    if previous != Some(journal) {
+        backend.save(journal)?;
+    }
+    require_journal(backend, Some(journal))
+}
+
+fn check_activation(
+    backend: &mut impl ProxyBackend,
+    journal: &ProxyJournal,
+    expected: &ProxySettings,
+) -> Result<(), String> {
+    require_journal(backend, Some(journal))?;
+    #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+    backend.check(journal)?;
+    if backend.read()? != *expected {
+        return Err("PROXY_OWNERSHIP_CHANGED: activation cancelled".into());
+    }
+    Ok(())
+}
+
+fn prepare_activation(
+    backend: &mut impl ProxyBackend,
+    journal: &mut ProxyJournal,
+) -> Result<(), String> {
+    #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+    backend.arm(journal)?;
+    check_activation(backend, journal, &journal.original)?;
+    #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+    {
+        // READY alone cannot authorize rollback. Publish intent only after
+        // verifying the unchanged baseline and the live observer, then
+        // check both again immediately before the first setter.
+        let intent = ProxyJournal {
+            unarmed: false,
+            ..journal.clone()
+        };
+        backend.save(&intent)?;
+        *journal = intent;
+        check_activation(backend, journal, &journal.original)?;
+    }
+    Ok(())
+}
+
 fn enable_transaction(
     backend: &mut impl ProxyBackend,
     previous: Option<ProxyJournal>,
 ) -> Result<ProxyJournal, String> {
-    let current = backend.read()?;
     if let Some(journal) = previous {
         ensure_previous_owner_inactive(journal.owner_pid)?;
         if journal.version != 2 {
             return Err("Неподдерживаемый proxy journal".into());
         }
-        if current == journal.target && current == ProxySettings::owned_target() && journal.applied
+        if journal.applied
+            && !journal.unarmed
+            && journal.target == ProxySettings::owned_target()
+            && backend.read()? == journal.target
         {
-            return Ok(journal);
+            let mut resumed = journal.clone();
+            claim_journal(backend, &mut resumed, Some(&journal))?;
+            #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+            backend.arm(&resumed)?;
+            check_activation(backend, &resumed, &resumed.target)?;
+            return Ok(resumed);
         }
         restore_transaction(backend, &journal)?;
     }
     let original = backend.read()?;
+    if !original.restorable() {
+        return Err("PROXY_SNAPSHOT_UNRESTORABLE".into());
+    }
     let target = ProxySettings::owned_target();
     // A loopback endpoint alone is not proof that this instance owns it.
-    if original == target || original == ProxySettings::legacy_target() {
+    if original.points_to_runtime() {
         return Err(
             "PROXY_UNKNOWN_OWNER: loopback proxy уже установлен без journal владельца.".into(),
         );
@@ -116,23 +270,39 @@ fn enable_transaction(
         original,
         target,
         applied: false,
+        unarmed: cfg!(all(windows, feature = "proxy-recovery-trial")),
+        #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+        trial: None,
     };
-    backend.save(&journal)?; // durable recovery information BEFORE any side effect
-    let result = backend.write(&journal.target).and_then(|_| {
-        if backend.read()? != journal.target {
-            return Err("WinINet не подтвердил запрошенный proxy".into());
+    claim_journal(backend, &mut journal, None)?;
+    if let Err(error) = prepare_activation(backend, &mut journal) {
+        // No setter was called. Do not authorize a future rollback if another
+        // application later selects the same endpoint.
+        let unchanged = backend.read().ok().as_ref() == Some(&journal.original);
+        require_journal(backend, Some(&journal))?;
+        if unchanged {
+            backend.clear()?;
+        } else if !journal.unarmed {
+            journal.unarmed = true;
+            backend.save(&journal)?;
         }
-        journal.applied = true;
-        backend.save(&journal)
+        return Err(error);
+    }
+    let write = backend.write(&journal.target);
+    let partial = write.is_err();
+    let result = write.and_then(|_| {
+        backend.notify()?;
+        check_activation(backend, &journal, &journal.target)?;
+        let committed = ProxyJournal {
+            applied: true,
+            ..journal.clone()
+        };
+        backend.save(&committed)?;
+        journal = committed;
+        check_activation(backend, &journal, &journal.target)
     });
     if let Err(error) = result {
-        let rollback = restore_transaction(
-            backend,
-            &ProxyJournal {
-                applied: false,
-                ..journal
-            },
-        );
+        let rollback = restore_checked(backend, &journal, partial);
         return Err(match rollback {
             Ok(_) => format!("Proxy setup failed; original settings restored: {error}"),
             Err(_) => {
@@ -149,7 +319,9 @@ fn enable_ready_transaction(
     confirm_runtime: impl FnOnce() -> Result<(), String>,
 ) -> Result<ProxyJournal, String> {
     let journal = enable_transaction(backend, previous)?;
-    if let Err(error) = confirm_runtime() {
+    if let Err(error) =
+        confirm_runtime().and_then(|_| check_activation(backend, &journal, &journal.target))
+    {
         return match restore_transaction(backend, &journal) {
             Ok(_) => Err(error),
             Err(cleanup) => Err(format!("PROXY_CLEANUP_INCOMPLETE: {error}; {cleanup}")),
@@ -281,15 +453,22 @@ fn write_wininet_settings(settings: &ProxySettings) -> Result<(), String> {
     {
         return Err("WinINet отклонил изменение proxy/PAC/autodetect.".into());
     }
-    notify_wininet()
+    Ok(())
 }
 #[cfg(target_os = "windows")]
 fn notify_wininet() -> Result<(), String> {
     use windows_sys::Win32::Networking::WinInet::*;
-    for option in [INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_OPTION_REFRESH] {
-        if unsafe { InternetSetOptionW(null(), option, null(), 0) } == 0 {
-            return Err("WinINet refresh не подтверждён.".into());
-        }
+    notify_clients(|option| unsafe { InternetSetOptionW(null(), option, null(), 0) != 0 })
+}
+#[cfg(any(windows, test))]
+fn notify_clients(mut send: impl FnMut(u32) -> bool) -> Result<(), String> {
+    use windows_sys::Win32::Networking::WinInet::{
+        INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
+    };
+    let changed = send(INTERNET_OPTION_SETTINGS_CHANGED);
+    let refreshed = send(INTERNET_OPTION_REFRESH);
+    if !changed || !refreshed {
+        return Err("WinINet refresh не подтверждён.".into());
     }
     Ok(())
 }
@@ -303,17 +482,24 @@ pub(crate) fn read_wininet_settings() -> Result<ProxySettings, String> {
 }
 
 struct NativeProxyBackend<'a> {
-    app: &'a AppHandle,
+    path: &'a Path,
 }
 fn journal_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(application_data_root(app)
         .map_err(|_| "Нет proxy journal каталога".to_string())?
-        .join("system-proxy-ownership-v2.dpapi"))
+        .join(JOURNAL_FILE))
 }
 fn load_journal(app: &AppHandle) -> Result<Option<ProxyJournal>, String> {
     load_journal_at(&journal_path(app)?)
 }
 fn load_journal_at(path: &Path) -> Result<Option<ProxyJournal>, String> {
+    let journal = read_journal_at(path)?;
+    if let Some(record) = &journal {
+        ensure_previous_owner_inactive(record.owner_pid)?;
+    }
+    Ok(journal)
+}
+fn read_journal_at(path: &Path) -> Result<Option<ProxyJournal>, String> {
     let Some(payload) = crate::compat_storage::read_state_file(path, 256 * 1024)
         .map_err(|error| format!("PROXY_JOURNAL_READ_FAILED: original preserved: {error}"))?
     else {
@@ -324,21 +510,44 @@ fn load_journal_at(path: &Path) -> Result<Option<ProxyJournal>, String> {
     if journal.version != 2 {
         return Err("Неподдерживаемый proxy journal".into());
     }
-    ensure_previous_owner_inactive(journal.owner_pid)?;
+    #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+    if journal
+        .trial
+        .as_ref()
+        .is_some_and(|binding| !binding.valid())
+    {
+        return Err("PROXY_RECOVERY_IDENTITY_INVALID".into());
+    }
     if (journal.target != ProxySettings::owned_target()
         && journal.target != ProxySettings::legacy_target())
-        || [&journal.original, &journal.target].iter().any(|settings| {
-            settings.flags > 15
-                || [&settings.server, &settings.bypass, &settings.pac]
-                    .iter()
-                    .any(|text| text.contains('\0') || text.len() > 65536)
-        })
+        || !journal.original.restorable()
+        || journal.owner_pid == 0
+        || (journal.applied && journal.unarmed)
     {
         return Err("Proxy journal содержит неверную структуру".into());
     }
     Ok(Some(journal))
 }
 impl ProxyBackend for NativeProxyBackend<'_> {
+    #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+    fn bind(&mut self, journal: &mut ProxyJournal) -> Result<(), String> {
+        journal.trial = Some(trial::binding(self.path, journal)?);
+        Ok(())
+    }
+    #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+    fn arm(&mut self, journal: &ProxyJournal) -> Result<(), String> {
+        trial::arm(journal)
+    }
+    #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+    fn check(&self, journal: &ProxyJournal) -> Result<(), String> {
+        trial::check(journal)
+    }
+    fn saved(&self) -> Result<Option<ProxyJournal>, String> {
+        load_journal_at(self.path)
+    }
+    fn notify(&mut self) -> Result<(), String> {
+        notify_wininet()
+    }
     fn read(&mut self) -> Result<ProxySettings, String> {
         read_wininet_settings()
     }
@@ -359,19 +568,42 @@ impl ProxyBackend for NativeProxyBackend<'_> {
         if plaintext.len() > 128 * 1024 {
             return Err("Proxy journal превышает лимит".into());
         }
-        atomic_write_text(
-            &journal_path(self.app)?,
-            &encrypt_access_key(&plaintext)?,
-            "Proxy journal",
-        )
+        atomic_write_text(self.path, &encrypt_access_key(&plaintext)?, "Proxy journal")
     }
     fn clear(&mut self) -> Result<(), String> {
-        let path = journal_path(self.app)?;
-        if path.exists() {
-            fs::remove_file(path)
-                .map_err(|_| "Не удалось удалить завершённый proxy journal".to_string())?;
+        let _parents = lock_runtime_parent_paths(self.path)?;
+        fs::remove_file(self.path)
+            .map_err(|_| "Не удалось удалить завершённый proxy journal".to_string())
+    }
+}
+// A successor can start while an earlier process is still cleaning up.
+// One kernel mutex covers the whole journal + WinINet operation, including
+// a trial observer's crash path. Always reread after an abandoned lock.
+#[cfg(windows)]
+fn proxy_lock(path: &Path) -> Result<impl Drop, String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0},
+        System::Threading::*,
+    };
+    struct Lock(OwnedHandle, std::marker::PhantomData<*mut ()>);
+    impl Drop for Lock {
+        fn drop(&mut self) {
+            unsafe { ReleaseMutex(self.0.as_raw_handle()) };
         }
-        Ok(())
+    }
+    let id = sha256_hex_bytes(path.to_string_lossy().to_lowercase().as_bytes());
+    let name: Vec<_> = format!("Global\\VKarmani.Proxy.v2.{id}\0")
+        .encode_utf16()
+        .collect();
+    let raw = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+    if raw.is_null() {
+        return Err("PROXY_LOCK_UNAVAILABLE".into());
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    match unsafe { WaitForSingleObject(raw, 6000) } {
+        WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Lock(handle, std::marker::PhantomData)),
+        _ => Err("PROXY_LOCK_UNAVAILABLE".into()),
     }
 }
 // Refresh never writes proxy settings, clears the journal or restores DIRECT.
@@ -383,6 +615,7 @@ fn refresh_checked(
     let owned = journal()?.ok_or("PROXY_UNKNOWN_OWNER")?;
     if owned.owner_pid != std::process::id()
         || !owned.applied
+        || owned.unarmed
         || owned.target != ProxySettings::owned_target()
         || settings()? != owned.target
     {
@@ -396,28 +629,59 @@ fn refresh_checked(
 }
 
 pub(crate) fn refresh_owned_windows_proxy(app: &AppHandle) -> Result<ProxyStatus, String> {
-    refresh_checked(|| load_journal(app), read_wininet_settings, notify_wininet)
+    #[cfg(windows)]
+    let _lock = proxy_lock(&journal_path(app)?)?;
+    refresh_checked(
+        || {
+            let journal = load_journal(app)?;
+            #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+            if let Some(record) = &journal {
+                trial::check(record)?;
+            }
+            Ok(journal)
+        },
+        read_wininet_settings,
+        notify_wininet,
+    )
 }
 
 pub(crate) fn enable_owned_windows_proxy(
     app: &AppHandle,
     confirm_runtime: impl FnOnce() -> Result<(), String>,
 ) -> Result<ProxyStatus, String> {
-    let mut backend = NativeProxyBackend { app };
-    let journal = enable_ready_transaction(&mut backend, load_journal(app)?, confirm_runtime)?;
+    let path = journal_path(app)?;
+    #[cfg(windows)]
+    let _lock = proxy_lock(&path)?;
+    let mut backend = NativeProxyBackend { path: &path };
+    let result = enable_ready_transaction(&mut backend, load_journal_at(&path)?, confirm_runtime);
+    #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+    if result.is_err() {
+        trial::after_failure(&path)?;
+    }
+    let journal = result?;
     Ok(journal.target.status())
 }
 pub(crate) fn restore_owned_windows_proxy(app: &AppHandle) -> Result<Option<ProxyStatus>, String> {
-    let Some(journal) = load_journal(app)? else {
-        return Ok(None);
-    };
-    restore_transaction(&mut NativeProxyBackend { app }, &journal)
-        .map(|value| value.map(|settings| settings.status()))
+    let path = journal_path(app)?;
+    #[cfg(windows)]
+    let _lock = proxy_lock(&path)?;
+    let result = load_journal_at(&path).and_then(|journal| match journal {
+        Some(journal) => restore_transaction(&mut NativeProxyBackend { path: &path }, &journal),
+        None => Ok(None),
+    });
+    #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+    if result.is_err() {
+        trial::after_failure(&path)?;
+    } else {
+        trial::stop()?;
+    }
+    result.map(|value| value.map(|settings| settings.status()))
 }
 pub(crate) fn windows_proxy_ownership_state(app: &AppHandle) -> String {
     match load_journal(app) {
         Ok(None) => "none",
         Ok(Some(journal)) => match read_wininet_settings() {
+            Ok(_) if journal.unarmed => "changed",
             Ok(current) if current == journal.target => {
                 if journal.applied {
                     "owned"
@@ -471,6 +735,9 @@ mod tests {
             original: original.clone(),
             target: ProxySettings::legacy_target(),
             applied: true,
+            unarmed: false,
+            #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+            trial: None,
         };
         fake.current = journal.target.clone();
         fake.journal = Some(journal.clone());
@@ -514,6 +781,9 @@ mod tests {
             original: backend().current,
             target: ProxySettings::owned_target(),
             applied: true,
+            unarmed: false,
+            #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+            trial: None,
         };
         let encrypted = encrypt_access_key(&serde_json::to_string(&journal).unwrap()).unwrap();
         fs::write(&path, &encrypted).unwrap();
@@ -559,6 +829,9 @@ mod tests {
             original: backend().current,
             target: ProxySettings::owned_target(),
             applied: true,
+            unarmed: false,
+            #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+            trial: None,
         };
         let encrypted = encrypt_access_key(&serde_json::to_string(&journal).unwrap()).unwrap();
         fs::write(&original, &encrypted).unwrap();
@@ -577,6 +850,13 @@ mod tests {
     struct Fake {
         current: ProxySettings,
         journal: Option<ProxyJournal>,
+        notifications: usize,
+        fail_notify: bool,
+        changed_while_saving: Option<ProxySettings>,
+        #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+        observer_lost_at: Option<usize>,
+        #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+        foreign_before_ready: bool,
         reads: usize,
         fail_read: Option<usize>,
         writes: usize,
@@ -584,6 +864,21 @@ mod tests {
         fail_save: bool,
     }
     impl ProxyBackend for Fake {
+        #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+        fn arm(&mut self, journal: &ProxyJournal) -> Result<(), String> {
+            if self.foreign_before_ready {
+                assert!(self.journal.as_ref().unwrap().unarmed);
+                self.current = journal.target.clone();
+            }
+            Ok(())
+        }
+        #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+        fn check(&self, _: &ProxyJournal) -> Result<(), String> {
+            if self.observer_lost_at == Some(self.writes) {
+                return Err("PROXY_RECOVERY_NOT_READY".into());
+            }
+            Ok(())
+        }
         fn read(&mut self) -> Result<ProxySettings, String> {
             self.reads += 1;
             if self.fail_read == Some(self.reads) {
@@ -600,15 +895,28 @@ mod tests {
             self.current = settings.clone();
             Ok(())
         }
+        fn saved(&self) -> Result<Option<ProxyJournal>, String> {
+            Ok(self.journal.clone())
+        }
         fn save(&mut self, journal: &ProxyJournal) -> Result<(), String> {
             if self.fail_save {
                 return Err("injected disk failure".into());
             }
             self.journal = Some(journal.clone());
+            if let Some(changed) = self.changed_while_saving.take() {
+                self.current = changed;
+            }
             Ok(())
         }
         fn clear(&mut self) -> Result<(), String> {
             self.journal = None;
+            Ok(())
+        }
+        fn notify(&mut self) -> Result<(), String> {
+            self.notifications += 1;
+            if self.fail_notify {
+                return Err("injected notification failure".into());
+            }
             Ok(())
         }
     }
@@ -621,11 +929,168 @@ mod tests {
                 pac: "https://pac.example/config.pac".into(),
             },
             journal: None,
+            notifications: 0,
+            fail_notify: false,
+            changed_while_saving: None,
+            #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+            observer_lost_at: None,
+            #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+            foreign_before_ready: false,
             reads: 0,
             fail_read: None,
             writes: 0,
             fail_write: None,
             fail_save: false,
+        }
+    }
+    #[test]
+    fn foreign_bypass_or_pac_cannot_make_a_runtime_endpoint_a_safe_baseline() {
+        let mut fake = backend();
+        fake.current.flags |= 2;
+        for endpoint in [
+            format!("http=127.0.0.1:{HTTP_PORT}"),
+            format!("https=http://LOCALHOST:{HTTP_PORT}"),
+            format!("socks=[::1]:{SOCKS_PORT}"),
+        ] {
+            fake.current.server = endpoint;
+            assert!(enable_transaction(&mut fake, None)
+                .unwrap_err()
+                .starts_with("PROXY_UNKNOWN_OWNER"));
+            assert_eq!(fake.writes, 0);
+            assert!(fake.journal.is_none());
+        }
+    }
+
+    #[test]
+    fn notification_failure_never_suppresses_the_other_option() {
+        for reject in [Some(39), Some(37), None] {
+            let mut sent = Vec::new();
+            let result = notify_clients(|option| {
+                sent.push(option);
+                Some(option) != reject
+            });
+            assert_eq!(sent, [39, 37]);
+            assert_eq!(result.is_err(), reject.is_some());
+        }
+    }
+
+    #[test]
+    fn failed_prepare_may_only_use_the_same_unmodified_record() {
+        for replaced in [false, true] {
+            let mut fake = backend();
+            let owned = enable_transaction(&mut fake, None).unwrap();
+            fake.fail_save = true;
+            if replaced {
+                fake.journal.as_mut().unwrap().original.pac.clear();
+            }
+            let saved = fake.journal.clone();
+            let result = restore_transaction(&mut fake, &owned);
+            if replaced {
+                assert!(result.is_err());
+                assert_eq!(fake.journal, saved);
+                assert_eq!(fake.current, owned.target);
+                assert_eq!(fake.writes, 1);
+            } else {
+                assert_eq!(result.unwrap(), Some(owned.original));
+                assert!(fake.journal.is_none());
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+    fn lost_observer_blocks_mutation_or_rolls_back_before_success() {
+        for writes in [0, 1] {
+            let mut fake = backend();
+            let original = fake.current.clone();
+            fake.observer_lost_at = Some(writes);
+            assert!(enable_ready_transaction(&mut fake, None, || panic!("not ready")).is_err());
+            assert_eq!(fake.current, original);
+            assert_eq!(fake.writes, writes * 2);
+            assert!(fake.journal.is_none());
+        }
+    }
+
+    #[test]
+    #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+    fn matching_foreign_target_before_ready_is_not_our_write() {
+        let mut fake = backend();
+        fake.foreign_before_ready = true;
+        assert!(enable_transaction(&mut fake, None).is_err());
+        let preflight = fake.journal.clone().unwrap();
+        assert!(preflight.unarmed);
+        assert_eq!(fake.current, preflight.target);
+        assert!(restore_transaction(&mut fake, &preflight).is_err());
+        assert_eq!(fake.current, preflight.target);
+        assert_eq!(fake.journal, Some(preflight));
+        assert_eq!(fake.writes, 0);
+        assert_eq!(fake.notifications, 0);
+    }
+
+    #[test]
+    fn cancelled_attempt_never_authorizes_a_later_matching_proxy() {
+        let mut fake = backend();
+        let mut foreign = fake.current.clone();
+        foreign.server = "other.example:9000".into();
+        fake.changed_while_saving = Some(foreign.clone());
+        assert!(enable_transaction(&mut fake, None).is_err());
+        assert_eq!(fake.current, foreign);
+        let cancelled = fake.journal.clone().unwrap();
+        assert!(cancelled.unarmed);
+        fake.current = cancelled.target.clone();
+        assert!(restore_transaction(&mut fake, &cancelled).is_err());
+        assert_eq!(fake.current, cancelled.target);
+        assert_eq!(fake.writes, 0);
+        assert_eq!(fake.journal, Some(cancelled));
+    }
+
+    #[test]
+    fn retry_after_failed_refresh_notifies_even_if_values_are_already_restored() {
+        let mut fake = backend();
+        let owned = enable_transaction(&mut fake, None).unwrap();
+        fake.fail_notify = true;
+        assert!(restore_transaction(&mut fake, &owned).is_err());
+        assert_eq!(fake.current, owned.original);
+        let pending = fake.journal.clone().unwrap();
+        assert!(restore_transaction(&mut fake, &pending).is_err());
+        assert_eq!(fake.journal.as_ref(), Some(&pending));
+        fake.fail_notify = false;
+        restore_transaction(&mut fake, &pending).unwrap();
+        assert_eq!(fake.notifications, 4);
+        assert_eq!(fake.writes, 2);
+        assert!(fake.journal.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resuming_a_dead_owner_changes_the_durable_pid_before_success() {
+        let mut fake = backend();
+        let mut retired = enable_transaction(&mut fake, None).unwrap();
+        retired.owner_pid = u32::MAX - 3;
+        fake.journal = Some(retired.clone());
+        let resumed = enable_transaction(&mut fake, Some(retired.clone())).unwrap();
+        assert_eq!(resumed.owner_pid, std::process::id());
+        assert_eq!(resumed.original, retired.original);
+        assert_eq!(fake.journal.as_ref(), Some(&resumed));
+        assert_eq!(fake.writes, 1);
+    }
+
+    #[test]
+    fn activation_and_restore_recheck_proxy_after_journal_io() {
+        for restoring in [false, true] {
+            let mut fake = backend();
+            let owned = restoring.then(|| enable_transaction(&mut fake, None).unwrap());
+            let mut changed = fake.current.clone();
+            changed.pac = "https://new.example/proxy.pac".into();
+            let writes = fake.writes;
+            fake.changed_while_saving = Some(changed.clone());
+            if let Some(owned) = owned {
+                assert!(restore_transaction(&mut fake, &owned).is_err());
+            } else {
+                assert!(enable_transaction(&mut fake, None).is_err());
+            }
+            assert_eq!(fake.current, changed);
+            assert_eq!(fake.writes, writes);
         }
     }
     #[test]
@@ -719,7 +1184,7 @@ mod tests {
     }
     #[test]
     fn failed_restore_observation_preserves_journal_before_and_after_write() {
-        for failed_read in [1, 2] {
+        for failed_read in [1, 2, 3] {
             let mut fake = backend();
             let original = fake.current.clone();
             let journal = enable_transaction(&mut fake, None).unwrap();
@@ -730,7 +1195,7 @@ mod tests {
                 "injected WinINet query failure"
             );
             assert!(fake.journal.is_some());
-            if failed_read == 1 {
+            if failed_read < 3 {
                 assert_eq!(fake.writes, writes);
                 assert_eq!(fake.current, journal.target);
             } else {
@@ -789,6 +1254,13 @@ mod tests {
         assert!(fake.journal.is_some());
         let retry_journal = fake.journal.clone().unwrap();
         fake.fail_write = None;
+        // A later process cannot attribute a mixed snapshot to the failed
+        // setter. Retry only after the exact owned target is established.
+        let mixed = fake.current.clone();
+        assert!(restore_transaction(&mut fake, &retry_journal).is_err());
+        assert_eq!(fake.current, mixed);
+        assert!(fake.journal.is_some());
+        fake.current = journal.target.clone();
         restore_transaction(&mut fake, &retry_journal).unwrap();
         assert!(fake.journal.is_none());
     }
@@ -802,6 +1274,9 @@ mod tests {
             original: original.clone(),
             target: ProxySettings::owned_target(),
             applied: false,
+            unarmed: false,
+            #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+            trial: None,
         };
         fake.current = journal.target.clone();
         fake.journal = Some(journal.clone());
@@ -877,6 +1352,11 @@ mod tests {
                 assert!(fake.journal.as_ref().is_some_and(|saved| !saved.applied));
                 fake.fail_write = None;
                 let saved = fake.journal.clone().unwrap();
+                let mixed = fake.current.clone();
+                assert!(restore_transaction(&mut fake, &saved).is_err());
+                assert_eq!(fake.current, mixed);
+                assert!(fake.journal.is_some());
+                fake.current = journal.target.clone();
                 restore_transaction(&mut fake, &saved).unwrap();
                 assert!(fake.journal.is_none());
                 assert_eq!(fake.current, journal.original);

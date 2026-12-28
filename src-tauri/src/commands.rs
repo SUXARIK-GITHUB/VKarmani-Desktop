@@ -911,6 +911,14 @@ fn request_connect_blocking(request: ConnectRequest) -> Result<RuntimeStatus, St
             })
             .unwrap_or(false);
     if already_active {
+        if normalized_network_mode == "tun" {
+            let mut slot = state
+                .runtime
+                .lock()
+                .map_err(|_| "NETWORK_RUNTIME_UNAVAILABLE")?;
+            reconfirm_tun_runtime(&app, slot.as_mut().ok_or("NETWORK_RUNTIME_UNAVAILABLE")?)?;
+            _operation_guard.check()?;
+        }
         _operation_guard.commit();
         drop(_operation_guard);
         return Ok(build_runtime_status(&app, state));
@@ -1280,6 +1288,7 @@ fn request_connect_blocking(request: ConnectRequest) -> Result<RuntimeStatus, St
             TUN_INTERFACE_NAME,
             interface,
             expected_adapter.as_ref(),
+            &mut child,
         )
         .map_err(|error| {
             format!("Не удалось подготовить Windows-маршруты для TUN режима: {error}")
@@ -1320,6 +1329,7 @@ fn request_connect_blocking(request: ConnectRequest) -> Result<RuntimeStatus, St
     _operation_guard.stage("publishing")?;
     if let Some(adapter) = tun_adapter {
         record_owned_tun_adapter(&app, adapter, &mut child)?;
+        _operation_guard.check()?;
     }
 
     if let Ok(mut guard) = state.active_server_label.lock() {
@@ -1414,33 +1424,75 @@ pub(crate) async fn rollback_failed_connect(
     .map_err(|_| "Откат подключения был прерван".to_string())?
 }
 
+// Stop announcements and successful cleanup must update the flag and
+// generation together, even while the operation lease is held by Connect.
+fn announce_disconnect(state: &AppState) -> Result<u64, String> {
+    use std::sync::atomic::Ordering;
+    let _machine = state
+        .operation_machine
+        .lock()
+        .map_err(|_| "NETWORK_RUNTIME_UNAVAILABLE")?;
+    state.stop_requested.store(true, Ordering::Release);
+    Ok(state
+        .operation_generation
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1))
+}
+
+fn finish_network_cleanup(state: &AppState, generation: u64) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let _machine = state
+        .operation_machine
+        .lock()
+        .map_err(|_| "NETWORK_RUNTIME_UNAVAILABLE")?;
+    if state.operation_generation.load(Ordering::Acquire) != generation {
+        return Err("OPERATION_CANCELLED: поступил новый запрос отключения.".into());
+    }
+    state.stop_requested.store(false, Ordering::Release);
+    Ok(())
+}
+
+#[test]
+fn p038_successful_repair_releases_only_the_failed_stop_generation() {
+    use std::sync::atomic::Ordering;
+    let state = AppState::default();
+    let failed = announce_disconnect(&state).unwrap();
+    assert!(state.stop_requested.load(Ordering::Acquire));
+    let newer = announce_disconnect(&state).unwrap();
+    assert!(finish_network_cleanup(&state, failed).is_err());
+    assert!(state.stop_requested.load(Ordering::Acquire));
+    finish_network_cleanup(&state, newer).unwrap();
+    assert!(!state.stop_requested.load(Ordering::Acquire));
+    assert_eq!(state.operation_generation.load(Ordering::Acquire), newer);
+}
+
 #[tauri::command]
 pub(crate) async fn request_disconnect(app: AppHandle) -> Result<RuntimeStatus, String> {
-    app.state::<AppState>()
-        .stop_requested
-        .store(true, std::sync::atomic::Ordering::Release);
-    app.state::<AppState>()
-        .operation_generation
-        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    tauri::async_runtime::spawn_blocking(move || request_disconnect_blocking(app))
+    let generation = announce_disconnect(&app.state::<AppState>())?;
+    tauri::async_runtime::spawn_blocking(move || disconnect_generation(app, generation))
         .await
         .map_err(|error| format!("Отключение Xray было прервано: {error}"))?
 }
 
 pub(crate) fn request_disconnect_blocking(app: AppHandle) -> Result<RuntimeStatus, String> {
+    let generation = announce_disconnect(&app.state::<AppState>())?;
+    disconnect_generation(app, generation)
+}
+
+fn disconnect_generation(app: AppHandle, generation: u64) -> Result<RuntimeStatus, String> {
+    use std::sync::atomic::Ordering;
     let state = app.state::<AppState>();
-    state
-        .stop_requested
-        .store(true, std::sync::atomic::Ordering::Release);
-    state
-        .operation_generation
-        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let mut operation = begin_runtime_operation(
         &state,
         Duration::from_secs(18),
         "disconnect",
         Duration::from_secs(20),
     )?;
+    if state.operation_generation.load(Ordering::Acquire) != generation
+        || !state.stop_requested.load(Ordering::Acquire)
+    {
+        return Err("OPERATION_CANCELLED: запрос отключения уже заменён.".into());
+    }
     operation.stage("stopping")?;
     stop_managed_or_starting_runtime(&app, &state, true, "user_disconnect")?;
     restore_saved_proxy_state(&app, &state, "user_disconnect")?;
@@ -1458,10 +1510,8 @@ pub(crate) fn request_disconnect_blocking(app: AppHandle) -> Result<RuntimeStatu
     let _ = append_runtime_event(&app, "Xray runtime остановлен пользователем.");
     let _ = app.emit("vkarmani://native-disconnect", "idle");
     refresh_tray_menu(&app);
+    finish_network_cleanup(&state, generation)?;
     operation.commit();
-    state
-        .stop_requested
-        .store(false, std::sync::atomic::Ordering::Release);
     drop(operation);
     Ok(build_runtime_status(&app, state))
 }
@@ -1849,6 +1899,9 @@ pub(crate) async fn repair_runtime_environment(app: AppHandle) -> Result<Runtime
 
 pub(crate) fn repair_runtime_environment_blocking(app: AppHandle) -> Result<RuntimeStatus, String> {
     let state = app.state::<AppState>();
+    let generation = state
+        .operation_generation
+        .load(std::sync::atomic::Ordering::Acquire);
     let mut _operation_guard =
         acquire_operation_lock(&state, Duration::from_secs(6), "runtime-operation")?;
 
@@ -1886,6 +1939,7 @@ pub(crate) fn repair_runtime_environment_blocking(app: AppHandle) -> Result<Runt
     }
     restore_saved_proxy_state(&app, &state, "manual_runtime_repair")?;
     cleanup_tun_routes_for_app(&app, TUN_INTERFACE_NAME, &[])?;
+    finish_network_cleanup(&state, generation)?;
     let _ = cleanup_runtime_config_files(&app);
     let _ = append_runtime_event(
         &app,

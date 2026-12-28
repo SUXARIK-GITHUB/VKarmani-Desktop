@@ -131,6 +131,36 @@ pub(crate) struct PendingStartStop {
     tun_server_ips: Vec<String>,
 }
 
+fn retain_failed_tun_restart(
+    state: &AppState,
+    mut child: OwnedXrayProcess,
+    config_hash: &str,
+    tun_server_ips: &[String],
+) {
+    // Close the kill-on-close job, but keep the original process handle
+    // until Disconnect obtains a positive exit observation.
+    child.release_integrity();
+    let mut slot = state
+        .pending_start_stop
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut starting = state
+        .starting_runtime
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    debug_assert!(slot.is_none() && starting.is_none());
+    *starting = Some(StartingCore {
+        pid: child.id(),
+        config_hash: config_hash.to_owned(),
+    });
+    *slot = Some(PendingStartStop {
+        child,
+        stopped: false,
+        routes_pending: true,
+        tun_server_ips: tun_server_ips.to_vec(),
+    });
+}
+
 impl PendingStartStop {
     fn confirm_exit(&mut self, state: &AppState) -> Result<(), String> {
         if state
@@ -219,6 +249,19 @@ mod pending_start_tests {
             pid
         );
         pending.confirm_exit(&state).unwrap();
+    }
+
+    #[test]
+    fn p038_restart_timeout_retains_exact_child_and_pending_routes() {
+        let state = AppState::default();
+        let child = pending_process().child;
+        let pid = child.id();
+        retain_failed_tun_restart(&state, child, "replacement", &[]);
+        let mut pending = state.pending_start_stop.lock().unwrap().take().unwrap();
+        assert_eq!(pending.child.id(), pid);
+        assert!(!pending.stopped && pending.routes_pending);
+        pending.confirm_exit(&state).unwrap();
+        assert!(pending.stopped && pending.routes_pending);
     }
 
     #[test]
@@ -1048,6 +1091,22 @@ fn try_self_restart_xray_runtime(
             Err(error) => return Err(Box::new((runtime, error))),
         };
 
+    let abort_restart = |mut replacement: OwnedXrayProcess| {
+        if terminate_child_with_timeout(&mut replacement, Duration::from_secs(3)).is_none()
+            && runtime.network_mode == "tun"
+        {
+            retain_failed_tun_restart(
+                state,
+                replacement,
+                &runtime.config_hash,
+                &runtime.tun_server_ips,
+            );
+            let _ = append_runtime_event(
+                app,
+                "PROCESS_STOP_UNCONFIRMED: TUN restart cleanup deferred",
+            );
+        }
+    };
     if let Err(error) = wait_for_restarted_xray_ready(
         app,
         state,
@@ -1055,33 +1114,38 @@ fn try_self_restart_xray_runtime(
         &log_path,
         XRAY_SELF_RESTART_READY_TIMEOUT,
     ) {
-        let _ = terminate_child_with_timeout(&mut child, Duration::from_secs(3));
+        abort_restart(child);
         return Err(Box::new((runtime, error)));
     }
 
     let tun_adapter = if runtime.network_mode == "tun" {
         let Some(interface) = runtime.tun_interface_plan else {
-            let _ = terminate_child_with_timeout(&mut child, Duration::from_secs(3));
+            abort_restart(child);
             return Err(Box::new((runtime, "TUN_INTERFACE_PLAN_MISSING".into())));
         };
         let tun_name = runtime
             .tun_interface_name
             .clone()
             .unwrap_or_else(|| TUN_INTERFACE_NAME.to_string());
-        let adapter =
-            match configure_tun_routes(app, &tun_name, interface, expected_adapter.as_ref()) {
-                Ok(adapter) => adapter,
-                Err(error) => {
-                    let _ = terminate_child_with_timeout(&mut child, Duration::from_secs(3));
-                    return Err(Box::new((
-                        runtime,
-                        format!("Xray перезапущен, но TUN маршруты не восстановились: {error}"),
-                    )));
-                }
-            };
+        let adapter = match configure_tun_routes(
+            app,
+            &tun_name,
+            interface,
+            expected_adapter.as_ref(),
+            &mut child,
+        ) {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                abort_restart(child);
+                return Err(Box::new((
+                    runtime,
+                    format!("Xray перезапущен, но TUN маршруты не восстановились: {error}"),
+                )));
+            }
+        };
         std::thread::sleep(Duration::from_millis(250));
         if let Err(error) = confirm_tun_routes_ready(app, interface, &adapter) {
-            let _ = terminate_child_with_timeout(&mut child, Duration::from_secs(3));
+            abort_restart(child);
             return Err(Box::new((runtime, error)));
         }
         let _ = append_runtime_event(
@@ -1094,7 +1158,7 @@ fn try_self_restart_xray_runtime(
     };
 
     if let Err(error) = check_current_operation(state) {
-        let _ = terminate_child_with_timeout(&mut child, Duration::from_secs(3));
+        abort_restart(child);
         return Err(Box::new((runtime, error)));
     }
     if runtime.network_mode == "tun" {
@@ -1102,7 +1166,7 @@ fn try_self_restart_xray_runtime(
             runtime.physical_binding.as_ref(),
             current_physical_binding(),
         ) {
-            let _ = terminate_child_with_timeout(&mut child, Duration::from_secs(3));
+            abort_restart(child);
             return Err(Box::new((
                 runtime,
                 format!("NETWORK_CHANGED_DURING_RESTART: {error}"),
@@ -1114,7 +1178,7 @@ fn try_self_restart_xray_runtime(
     match runtime_listeners_ready(&mut child) {
         Ok(true) => {}
         result => {
-            let _ = terminate_child_with_timeout(&mut child, Duration::from_secs(3));
+            abort_restart(child);
             let error = result
                 .err()
                 .unwrap_or_else(|| "XRAY_RESTART_LISTENERS_LOST".into());
@@ -1122,27 +1186,28 @@ fn try_self_restart_xray_runtime(
         }
     }
     if let Err(error) = check_current_operation(state) {
-        let _ = terminate_child_with_timeout(&mut child, Duration::from_secs(3));
+        abort_restart(child);
         return Err(Box::new((runtime, error)));
     }
     if let Some(adapter) = tun_adapter {
-        if let Err(error) = record_owned_tun_adapter(app, adapter, &mut child) {
-            let _ = terminate_child_with_timeout(&mut child, Duration::from_secs(3));
+        if let Err(error) = record_owned_tun_adapter(app, adapter, &mut child)
+            .and_then(|_| check_current_operation(state))
+        {
+            abort_restart(child);
             return Err(Box::new((runtime, error)));
         }
     }
+    let Ok(mut runtime_guard) = state.runtime.lock() else {
+        abort_restart(child);
+        return Err(Box::new((runtime, "NETWORK_RUNTIME_PUBLISH_FAILED".into())));
+    };
     runtime.child = child;
     runtime.started_at = unix_now_string();
     runtime.telemetry_epoch = next_telemetry_epoch();
     runtime.self_restart_count = attempt;
     runtime.last_self_restart_at = Some(unix_now_string());
-    match state.runtime.lock() {
-        Ok(mut runtime_guard) => *runtime_guard = Some(runtime),
-        Err(_) => {
-            let _ = terminate_child_with_timeout(&mut runtime.child, Duration::from_secs(3));
-            return Err(Box::new((runtime, "NETWORK_RUNTIME_PUBLISH_FAILED".into())));
-        }
-    }
+    *runtime_guard = Some(runtime);
+    drop(runtime_guard);
     if let Some(prepared) = prepared_network.as_mut() {
         prepared.committed = true;
     }
@@ -1172,7 +1237,12 @@ fn finalize_unexpected_xray_exit(
     exit_code: Option<i32>,
     reason: &str,
 ) {
-    if runtime.network_mode == "tun" {
+    if runtime.network_mode == "tun"
+        && state
+            .pending_start_stop
+            .lock()
+            .is_ok_and(|slot| slot.is_none())
+    {
         if let Err(error) = cleanup_tun_routes_for_app(
             app,
             runtime
