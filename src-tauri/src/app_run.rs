@@ -132,6 +132,34 @@ pub(crate) fn refresh_tray_menu(app: &AppHandle) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum NetworkExit {
+    Requested,
+    Final,
+}
+
+fn network_exit(event: &tauri::RunEvent, requested: bool) -> Option<NetworkExit> {
+    match event {
+        tauri::RunEvent::ExitRequested { .. } => Some(NetworkExit::Requested),
+        // Tao 0.34 delivers WM_ENDSESSION(TRUE) via LoopDestroyed, even if
+        // there was no ExitRequested. Never act on the earlier shutdown query.
+        tauri::RunEvent::Exit if cfg!(windows) && !requested => Some(NetworkExit::Final),
+        _ => None,
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn p038_final_exit_without_request_must_reach_network_cleanup_once() {
+    assert_eq!(
+        network_exit(&tauri::RunEvent::Exit, false),
+        Some(NetworkExit::Final)
+    );
+    assert_eq!(network_exit(&tauri::RunEvent::Exit, true), None);
+    assert_eq!(network_exit(&tauri::RunEvent::Ready, false), None);
+    assert_eq!(network_exit(&tauri::RunEvent::Resumed, false), None);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(all(windows, feature = "proxy-recovery-trial"))]
@@ -164,6 +192,7 @@ pub fn run() {
         }
         return;
     }
+    let mut requested = false;
     let builder = tauri::Builder::default();
     // The owner-test executable shares one routing journal, even when started
     // directly instead of via the BAT's exclusive launcher lock.
@@ -354,9 +383,12 @@ pub fn run() {
         ])
         .build(context)
         .expect("error while building VKarmani Desktop")
-        .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { .. } = event {
+        .run(move |app, event| match network_exit(&event, requested) {
+            Some(NetworkExit::Requested) => {
+                requested = true;
                 cleanup_application(app, "exit_requested");
             }
+            Some(NetworkExit::Final) => disconnect_at_session_end(app.clone()),
+            None => {}
         });
 }

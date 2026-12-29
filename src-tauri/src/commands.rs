@@ -1484,24 +1484,66 @@ pub(crate) fn request_disconnect_blocking(app: AppHandle) -> Result<RuntimeStatu
 }
 
 fn disconnect_generation(app: AppHandle, generation: u64) -> Result<RuntimeStatus, String> {
-    use std::sync::atomic::Ordering;
     let state = app.state::<AppState>();
-    let mut operation = begin_runtime_operation(
-        &state,
-        Duration::from_secs(18),
-        "disconnect",
-        Duration::from_secs(20),
-    )?;
+    release_network(&app, &state, generation, false)?;
+    Ok(build_runtime_status(&app, state))
+}
+
+// The last Windows shutdown notification may be the only event we get.
+// Reuse the owned disconnect path without touching the event loop or tray.
+// Bound the callback even if an OS call hangs. An interrupted cleanup still
+// has its durable ownership records for recovery at the next launch.
+pub(crate) fn disconnect_at_session_end(app: AppHandle) {
+    let (done, completion) = std::sync::mpsc::channel();
+    if std::thread::Builder::new()
+        .name("network-session-end".into())
+        .spawn(move || {
+            let state = app.state::<AppState>();
+            let result = announce_disconnect(&state)
+                .and_then(|generation| release_network(&app, &state, generation, true));
+            let message = if result.is_ok() {
+                "Обработка сетевого выхода при завершении сеанса выполнена."
+            } else {
+                "При завершении сеанса очистка сети не подтверждена."
+            };
+            let _ = append_runtime_event(&app, message);
+            let _ = done.send(());
+        })
+        .is_ok()
+    {
+        let _ = completion.recv_timeout(Duration::from_secs(3));
+    }
+}
+
+fn release_network(
+    app: &AppHandle,
+    state: &tauri::State<AppState>,
+    generation: u64,
+    ending_session: bool,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let wait = if ending_session {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs(18)
+    };
+    let mut operation =
+        begin_runtime_operation(state, wait, "disconnect", Duration::from_secs(20))?;
     if state.operation_generation.load(Ordering::Acquire) != generation
         || !state.stop_requested.load(Ordering::Acquire)
     {
         return Err("OPERATION_CANCELLED: запрос отключения уже заменён.".into());
     }
     operation.stage("stopping")?;
-    stop_managed_or_starting_runtime(&app, &state, true, "user_disconnect")?;
-    restore_saved_proxy_state(&app, &state, "user_disconnect")?;
-    cleanup_tun_routes_for_app(&app, TUN_INTERFACE_NAME, &[])?;
-    let _ = cleanup_runtime_config_files(&app);
+    let reason = if ending_session {
+        "session_end"
+    } else {
+        "user_disconnect"
+    };
+    stop_managed_or_starting_runtime(app, state, true, reason)?;
+    restore_saved_proxy_state(app, state, reason)?;
+    cleanup_tun_routes_for_app(app, TUN_INTERFACE_NAME, &[])?;
+    let _ = cleanup_runtime_config_files(app);
 
     if let Ok(mut guard) = state.connected.lock() {
         *guard = false;
@@ -1511,13 +1553,14 @@ fn disconnect_generation(app: AppHandle, generation: u64) -> Result<RuntimeStatu
         *guard = None;
     }
 
-    let _ = append_runtime_event(&app, "Xray runtime остановлен пользователем.");
-    let _ = app.emit("vkarmani://native-disconnect", "idle");
-    refresh_tray_menu(&app);
-    finish_network_cleanup(&state, generation)?;
+    if !ending_session {
+        let _ = append_runtime_event(app, "Xray runtime остановлен пользователем.");
+        let _ = app.emit("vkarmani://native-disconnect", "idle");
+        refresh_tray_menu(app);
+        finish_network_cleanup(state, generation)?;
+    }
     operation.commit();
-    drop(operation);
-    Ok(build_runtime_status(&app, state))
+    Ok(())
 }
 
 #[tauri::command]
