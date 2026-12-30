@@ -144,7 +144,7 @@ mod windows {
         }
         Err("DIRECT_NO_PHYSICAL_ROUTE".into())
     }
-    fn dns_servers(index: u32, luid: u64) -> Result<Vec<String>, String> {
+    pub(super) fn dns_servers(index: u32, luid: u64) -> Result<Vec<(IpAddr, u32)>, String> {
         // Aligned OS-owned result buffer, bounded retries if adapters change
         // between calls. No DNS request and no private adapter data persisted.
         let mut size = 15 * 1024u32;
@@ -202,7 +202,12 @@ mod windows {
                                         required,
                                     );
                                 }
-                                result.push(ip(&value).to_string());
+                                let scope = if family == AF_INET6 {
+                                    unsafe { value.Ipv6.Anonymous.sin6_scope_id }
+                                } else {
+                                    0
+                                };
+                                result.push((ip(&value), scope));
                             }
                         }
                         dns = unsafe { (*dns).Next };
@@ -270,7 +275,10 @@ mod windows {
         let alias =
             String::from_utf16(&interface.Alias[..len]).map_err(|_| "NETWORK_ALIAS_INVALID")?;
         let luid = unsafe { interface.InterfaceLuid.Value };
-        let dns = dns_servers(index, luid)?;
+        let dns = dns_servers(index, luid)?
+            .into_iter()
+            .map(|(ip, _)| ip.to_string())
+            .collect();
         Ok(DefaultRouteSnapshot {
             interface_index: index,
             interface_luid: luid,
@@ -426,6 +434,11 @@ mod windows {
 #[cfg(target_os = "windows")]
 pub(crate) fn read_physical_binding() -> Result<DefaultRouteSnapshot, String> {
     windows::binding_snapshot()
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn read_interface_dns(index: u32, luid: u64) -> Result<Vec<(IpAddr, u32)>, String> {
+    windows::dns_servers(index, luid)
 }
 pub(crate) fn direct_tcp_probe(
     address: std::net::SocketAddr,

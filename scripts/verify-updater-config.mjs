@@ -296,7 +296,9 @@ if (!fs.existsSync(workflowPath)) {
   const cargoLockPath = path.join(root, 'src-tauri/Cargo.lock');
   const cargoLock = fs.existsSync(cargoLockPath) ? fs.readFileSync(cargoLockPath, 'utf8') : '';
   const patchedPins = { rustls: '0.23.46', 'rustls-webpki': '0.103.16', 'webpki-roots': '1.0.10',
-    'quinn-proto': '0.11.18', 'webpki-root-certs': '1.0.10', plist: '1.10.0', 'quick-xml': '0.41.0' };
+    'quinn-proto': '0.11.19', 'quinn-udp': '0.5.16', cookie: '0.18.3',
+    serde_json: '1.0.157', url: '2.5.9', form_urlencoded: '1.2.3',
+    'webpki-root-certs': '1.0.10', plist: '1.10.0', 'quick-xml': '0.41.0' };
   const patchedPinsPresent = Object.entries(patchedPins).every(([name, version]) => cargoLock.includes(`name = "${name}"\nversion = "${version}"`)
     || cargoLock.includes(`name = "${name}"\r\nversion = "${version}"`));
   const tarPinned = /name = "tar"\r?\nversion = "0\.4\.45"/.test(cargoLock);

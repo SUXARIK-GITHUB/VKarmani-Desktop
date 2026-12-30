@@ -1,4 +1,4 @@
-//! Explicit debug-only owner test build; production admission is unchanged.
+//! Explicit debug-only owner test admission and shared Windows runtime config storage.
 use super::*;
 
 pub(crate) const LOCAL_TEST_ID: &str = "com.vkarmani.desktop.localtest";
@@ -73,12 +73,22 @@ pub(crate) fn local_test_metadata(config: &tauri::Config) -> Result<Value, Strin
     )
 }
 
+// Runtime files survive a forced exit. Only the current user can decrypt
+// the stored bytes. Only Xray's private stdin receives the verified JSON.
 pub(crate) fn local_config_bytes(path: &Path, expected: &str) -> Result<Vec<u8>, String> {
+    runtime_config_bytes(path, expected, 2 * 1024 * 1024)
+}
+
+pub(crate) fn runtime_config_bytes(
+    path: &Path,
+    expected: &str,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     let encrypted = crate::compat_storage::read_state_file(path, 16 * 1024 * 1024)
         .map_err(|_| "LOCAL_CONFIG_READ_FAILED")?
         .ok_or("LOCAL_CONFIG_MISSING")?;
     let plain = decrypt_access_key(&encrypted).map_err(|_| "LOCAL_CONFIG_DECRYPT_FAILED")?;
-    if plain.len() > 2 * 1024 * 1024 {
+    if plain.len() > limit {
         return Err("LOCAL_CONFIG_TOO_LARGE".into());
     }
     if sha256_hex_bytes(plain.as_bytes()) != expected {
@@ -88,9 +98,6 @@ pub(crate) fn local_config_bytes(path: &Path, expected: &str) -> Result<Vec<u8>,
 }
 
 pub(crate) fn runtime_config_disk_bytes(content: &[u8]) -> Result<Vec<u8>, String> {
-    if !local_test_build() {
-        return Ok(content.to_vec());
-    }
     let value = std::str::from_utf8(content).map_err(|_| "LOCAL_CONFIG_UTF8_REQUIRED")?;
     encrypt_access_key(value).map(String::into_bytes)
 }
@@ -119,7 +126,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let path = root.join("synthetic.dpapi");
         let plain = r#"{"synthetic":"NOT_A_REAL_SUBSCRIPTION"}"#;
-        let encrypted = encrypt_access_key(plain).unwrap();
+        let encrypted = runtime_config_disk_bytes(plain.as_bytes()).unwrap();
         fs::write(&path, &encrypted).unwrap();
         let hash = sha256_hex_bytes(plain.as_bytes());
         assert_eq!(local_config_bytes(&path, &hash).unwrap(), plain.as_bytes());

@@ -5,7 +5,7 @@ import type { RoutingPolicy, RunningAppInfo, SplitTunnelEntry, TunnelMode, TunRo
 import { listNativeWindowsServices } from '../services/runtime';
 import { PolicyChoice } from './PolicyChoice';
 import { policyEntryDisplay } from '../utils/policyDisplay';
-import { activePolicyEntries } from '../utils/appPolicies';
+import { activePolicyEntries, normalizeRuleValue } from '../utils/appPolicies';
 import { TunRoutingChoice } from './TunRoutingChoice';
 import '../styles/policies.css';
 
@@ -29,7 +29,19 @@ interface SplitTunnelModalProps {
 }
 
 function getAppValue(app: RunningAppInfo) {
-  return app.path || app.name;
+  if (!Number.isInteger(app.pid) || app.pid <= 0 || app.pid > 0xffffffff) return '';
+  if (typeof app.name !== 'string' || /[\\/\uFFFD]/.test(app.name)) return '';
+  if (app.path != null && typeof app.path !== 'string') return '';
+  const value = app.path || app.name;
+  const path = value.replace(/\\/g, '/');
+  if (path.includes('\uFFFD')) return '';
+  const file = path.slice(path.lastIndexOf('/') + 1);
+  if (app.path && (!path.includes('/') || file.toLowerCase() !== app.name.toLowerCase())) return '';
+  try {
+    return normalizeRuleValue('app', value) === path ? value : '';
+  } catch {
+    return '';
+  }
 }
 
 export function SplitTunnelModal({
@@ -237,7 +249,14 @@ export function SplitTunnelModal({
               {filteredRunningApps.slice(0, 160).map((app) => {
                 const value = getAppValue(app);
                 return (
-                  <button type="button" className="running-app-row" key={`${app.pid}-${value}`} onClick={() => onAddEntry('app', value, policy)}>
+                  <button type="button" className="running-app-row" key={`${app.pid}-${value}`}
+                    disabled={isLoadingApps || !value || (!app.path && !!appValue)}
+                    onClick={() => {
+                      if (isLoadingApps || !value) return;
+                      // Name-only inventory needs an explicit Add. Keep any pending manual input.
+                      if (app.path) onAddEntry('app', value, policy);
+                      else setAppValue(current => current || value);
+                    }}>
                     <strong>{app.name}</strong>
                     <small>{app.path || app.title || `PID ${app.pid}`}</small>
                   </button>

@@ -1,0 +1,57 @@
+[
+  {
+    "runtimeRevision": 3,
+    "lastOperation": {
+      "id": 1,
+      "kind": "connect",
+      "outcome": "completed"
+    },
+    "proxyOwnership": "none",
+    "routeOwnership": "none",
+    "ownedRoutes": []
+  },
+  {
+    "runtimeRevision": 6,
+    "lastOperation": {
+      "id": 2,
+      "kind": "connect",
+      "outcome": "failed"
+    },
+    "proxyOwnership": "none",
+    "routeOwnership": "none",
+    "ownedRoutes": []
+  },
+  {
+    "runtimeRevision": 9,
+    "lastOperation": {
+      "id": 3,
+      "kind": "connect",
+      "outcome": "failed"
+    },
+    "proxyOwnership": "none",
+    "routeOwnership": "none",
+    "ownedRoutes": []
+  },
+  {
+    "runtimeRevision": 12,
+    "lastOperation": {
+      "id": 4,
+      "kind": "connect",
+      "outcome": "failed"
+    },
+    "proxyOwnership": "none",
+    "routeOwnership": "none",
+    "ownedRoutes": []
+  },
+  {
+    "runtimeRevision": 15,
+    "lastOperation": {
+      "id": 5,
+      "kind": "connect",
+      "outcome": "cancelled"
+    },
+    "proxyOwnership": "none",
+    "routeOwnership": "none",
+    "ownedRoutes": []
+  }
+]

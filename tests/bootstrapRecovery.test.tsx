@@ -351,11 +351,13 @@ it.each([false, true])('late login uses current recovery admission while preserv
     pickPreferredServer: () => server, handleConnectionToggle: connect, setErrorText: error,
     tr: (_: unknown, ru: string) => ru, language: 'ru', normalizeNativeError: (e: Error) => e };
   for (const name of ['writeNativeInterfaceLog','setAuthLoading','setAccessKey','setSession','setDevices','setIsAuthorized',
-    'pushToast','setServers','saveLastKnownServers','setFavoriteServerIds','setProfileSyncInfo','setSelectedServerId']) bindings[name] = vi.fn();
+    'pushToast','setServers','saveLastKnownServers','setFavoriteServerIds','setProfileSyncInfo','setSelectedServerId','scheduleAutoPing']) bindings[name] = vi.fn();
   const pending = appFunction('authorizeWithAccessKey', bindings)('https://sub.vkarmani.com/synthetic');
   await vi.waitFor(() => expect(loadServers).toHaveBeenCalled());
   automatic.current = recovery; release([server]); await pending;
   expect(error.mock.calls).toEqual([['']]); expect(bindings.setProfileSyncInfo).toHaveBeenCalled();
+  expect(bindings.scheduleAutoPing).toHaveBeenCalledTimes(1);
+  expect(bindings.scheduleAutoPing).toHaveBeenCalledWith('authorized-profile');
   expect(connect).toHaveBeenCalledTimes(recovery ? 0 : 1);
 });
 

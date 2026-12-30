@@ -132,8 +132,40 @@ pub(crate) fn refresh_tray_menu(app: &AppHandle) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum NetworkExit {
+    Requested,
+    Final,
+}
+
+fn network_exit(event: &tauri::RunEvent, requested: bool) -> Option<NetworkExit> {
+    match event {
+        tauri::RunEvent::ExitRequested { .. } => Some(NetworkExit::Requested),
+        // Tao 0.34 delivers WM_ENDSESSION(TRUE) via LoopDestroyed, even if
+        // there was no ExitRequested. Never act on the earlier shutdown query.
+        tauri::RunEvent::Exit if cfg!(windows) && !requested => Some(NetworkExit::Final),
+        _ => None,
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn p038_final_exit_without_request_must_reach_network_cleanup_once() {
+    assert_eq!(
+        network_exit(&tauri::RunEvent::Exit, false),
+        Some(NetworkExit::Final)
+    );
+    assert_eq!(network_exit(&tauri::RunEvent::Exit, true), None);
+    assert_eq!(network_exit(&tauri::RunEvent::Ready, false), None);
+    assert_eq!(network_exit(&tauri::RunEvent::Resumed, false), None);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(all(windows, feature = "proxy-recovery-trial"))]
+    if let Some(code) = proxy_transaction::proxy_recovery_entry() {
+        std::process::exit(code);
+    }
     let context = tauri::generate_context!();
     if let Err(error) = validate_local_test_config(context.config()) {
         eprintln!("{error}");
@@ -160,6 +192,7 @@ pub fn run() {
         }
         return;
     }
+    let mut requested = false;
     let builder = tauri::Builder::default();
     // The owner-test executable shares one routing journal, even when started
     // directly instead of via the BAT's exclusive launcher lock.
@@ -182,7 +215,12 @@ pub fn run() {
             let _ = interface_logs_dir(app.handle());
             let _ = routing_logs_dir(app.handle());
             let _ = ensure_log_tree(app.handle());
-            let _ = cleanup_tun_routes_for_app(app.handle(), TUN_INTERFACE_NAME, &[]);
+            if let Err(error) = cleanup_tun_routes_for_app(app.handle(), TUN_INTERFACE_NAME, &[]) {
+                let _ = append_runtime_event(
+                    app.handle(),
+                    &format!("ROUTE_CLEANUP_INCOMPLETE (startup): {error}"),
+                );
+            }
             let _ = cleanup_runtime_config_files(app.handle());
             let state = app.state::<AppState>();
             let _ = recover_orphaned_system_proxy(app.handle(), &state, "startup_recovery");
@@ -345,9 +383,12 @@ pub fn run() {
         ])
         .build(context)
         .expect("error while building VKarmani Desktop")
-        .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { .. } = event {
+        .run(move |app, event| match network_exit(&event, requested) {
+            Some(NetworkExit::Requested) => {
+                requested = true;
                 cleanup_application(app, "exit_requested");
             }
+            Some(NetworkExit::Final) => disconnect_at_session_end(app.clone()),
+            None => {}
         });
 }

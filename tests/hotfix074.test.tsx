@@ -65,12 +65,12 @@ describe('Auto logical measurement in the shared queue', () => {
     broken=false; expect((await runPingBatch([p],measure,new AbortController().signal)).results[0].probe?.latencyMs).toBe(5);
   });
   it('preserves failed ordinary-node diagnostics while Auto aggregates member RTTs', async () => {
-    const failed=reply(9,false);
+    const failed={...reply(9,false), message:'reason=DIRECT_CONNECT_ERROR:10061;'};
     const batch=await runPingBatch([ordinary('ordinary')],async()=>failed,new AbortController().signal);
     expect(batch.results[0]).toMatchObject({status:'unreachable',probe:failed});
   });
   it.each([0,-1,NaN,Infinity])('rejects invalid successful latency %s', async value => {
-    expect((await runPingBatch([profile()],async()=>reply(value),new AbortController().signal)).unreachable).toBe(1);
+    expect((await runPingBatch([profile()],async()=>reply(value),new AbortController().signal)).notMeasured).toBe(1);
   });
   it('supports case-sensitive no-match fallback and excludes unrelated outbounds', () => {
     const input=structuredClone(auto); input.routing.balancers[0].selector=['POOL-'];
@@ -94,10 +94,10 @@ describe('Auto logical measurement in the shared queue', () => {
     (input.outbounds[0].settings!.vnext![0] as unknown as Record<string,unknown>).address=address;
     (input.outbounds[1].settings!.servers![0] as unknown as Record<string,unknown>).address=address;
     p.runtimeTemplate!.fullConfig=input; const probe=vi.fn();
-    expect((await runPingBatch([p],probe,new AbortController().signal)).unreachable).toBe(1);expect(probe).not.toHaveBeenCalled();
+    expect((await runPingBatch([p],probe,new AbortController().signal)).notMeasured).toBe(1);expect(probe).not.toHaveBeenCalled();
   });
   it.each([null,undefined,{success:true,latencyMs:'7'},{success:'yes',latencyMs:7}])('rejects malformed probe replies %j without unhandled rejection',async value=>{
-    expect((await runPingBatch([profile()],async()=>value as ConnectivityProbe,new AbortController().signal)).unreachable).toBe(1);
+    expect((await runPingBatch([profile()],async()=>value as ConnectivityProbe,new AbortController().signal)).notMeasured).toBe(1);
   });
   it('uses one four-worker budget across multiple Auto profiles and ordinary entries', async () => {
     const second=structuredClone(auto);second.remarks='Second independent profile';
@@ -108,19 +108,37 @@ describe('Auto logical measurement in the shared queue', () => {
   });
   it('cancels Auto members and queued profiles without late commit or leaked timers', async () => {
     vi.useFakeTimers({toFake:['setTimeout','clearTimeout','performance']});
+    const settle: (() => void)[] = [];
     try {
       const controller=new AbortController();const targets=[profile(),profile(),ordinary('next'),ordinary('last')];let calls=0;
-      const pending=runPingBatch(targets,()=>{calls++;return new Promise(()=>{});},controller.signal);await Promise.resolve();controller.abort();
+      const pending=runPingBatch(targets,()=>{calls++;return new Promise((_resolve,reject)=>settle.push(()=>reject(new Error('fixture complete'))));},controller.signal);await Promise.resolve();controller.abort();
       await vi.advanceTimersByTimeAsync(PING_ITEM_TIMEOUT_MS);const batch=await pending;
       expect(calls).toBe(4);expect(batch.cancelled).toBe(4);expect(applyPingBatch(targets,targets,batch)).toEqual(targets);expect(vi.getTimerCount()).toBe(0);
-    } finally {vi.useRealTimers();}
+    } finally {
+      settle.forEach(finish=>finish());
+      await vi.advanceTimersByTimeAsync(0);
+      vi.useRealTimers();
+    }
   });
   it('bounds all-timeout multi-profile work to the existing 60-second batch deadline', async () => {
     vi.useFakeTimers({toFake:['setTimeout','clearTimeout','performance']});
-    try {const targets=Array.from({length:50},()=>profile());const pending=runPingBatch(targets,()=>new Promise(()=>{}),new AbortController().signal);await vi.advanceTimersByTimeAsync(PING_BATCH_TIMEOUT_MS);const batch=await pending;expect(batch.timeout).toBe(50);expect(batch.durationMs).toBeLessThanOrEqual(PING_BATCH_TIMEOUT_MS);expect(vi.getTimerCount()).toBe(0);}finally{vi.useRealTimers();}
+    const settle: (() => void)[] = [];
+    try {
+      const targets=Array.from({length:50},()=>profile());
+      const pending=runPingBatch(targets,()=>new Promise((_resolve,reject)=>settle.push(()=>reject(new Error('fixture complete')))),new AbortController().signal);
+      await vi.advanceTimersByTimeAsync(PING_BATCH_TIMEOUT_MS);
+      const batch=await pending;
+      expect(batch.notMeasured).toBe(50);
+      expect(batch.durationMs).toBeLessThanOrEqual(PING_BATCH_TIMEOUT_MS);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      settle.forEach(finish=>finish());
+      await vi.advanceTimersByTimeAsync(0);
+      vi.useRealTimers();
+    }
   });
   it('fails closed on corrupt/unsupported/no-member graphs without network work', async () => {
-    const p=profile();p.runtimeTemplate!.fullConfig={outbounds:[]};const probe=vi.fn();const batch=await runPingBatch([p],probe,new AbortController().signal);expect(probe).not.toHaveBeenCalled();expect(batch.unreachable).toBe(1);
+    const p=profile();p.runtimeTemplate!.fullConfig={outbounds:[]};const probe=vi.fn();const batch=await runPingBatch([p],probe,new AbortController().signal);expect(probe).not.toHaveBeenCalled();expect(batch.notMeasured).toBe(1);
   });
 });
 describe('Settings geometry and explicit clipboard results', () => {

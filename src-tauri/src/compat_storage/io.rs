@@ -11,6 +11,23 @@ unsafe extern "system" {
 fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     let wide = |path: &Path| -> std::io::Result<Vec<u16>> {
+        // std::fs already supports long absolute paths. MoveFileExW also
+        // needs a verbatim path when the machine-wide long-path policy is
+        // disabled. Resolve only the existing parent, which the writer pins
+        // and checks for reparses; never canonicalize/follow the target file.
+        let extended;
+        let path = if path.as_os_str().encode_wide().count() >= 260 {
+            let parent = path
+                .parent()
+                .ok_or_else(|| state_path_error("STATE_PATH_INVALID"))?;
+            let name = path
+                .file_name()
+                .ok_or_else(|| state_path_error("STATE_PATH_INVALID"))?;
+            extended = parent.canonicalize()?.join(name);
+            extended.as_path()
+        } else {
+            path
+        };
         let mut text: Vec<u16> = path.as_os_str().encode_wide().collect();
         if text.contains(&0) {
             return Err(std::io::Error::new(
@@ -327,6 +344,51 @@ pub(crate) fn atomic_write_state_text_with_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(windows)]
+    fn long_state_paths_support_first_save_and_atomic_replacement() {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "vkarmani-long-state-{}",
+            crate::compat_storage::durable::random_state_id().unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        let mut parent = root.clone();
+        while parent.as_os_str().encode_wide().count() < 300 {
+            parent.push("protected-state-проверка");
+        }
+        fs::create_dir_all(&parent).unwrap();
+        let path = parent.join("synthetic.dpapi");
+        atomic_write_state_text(&path, "first").unwrap();
+        let reader = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let error = atomic_write_state_text(&path, "blocked").unwrap_err();
+        assert!(temporary_replace_conflict(&error, &path));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first");
+        drop(reader);
+        atomic_write_state_text(&path, "last").unwrap();
+        assert_eq!(
+            read_state_file(&path, 128).unwrap().as_deref(),
+            Some("last")
+        );
+        let linked = parent.join("linked.dpapi");
+        fs::hard_link(&path, &linked).unwrap();
+        assert!(atomic_write_state_text(&linked, "blocked").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "last");
+        fs::remove_file(linked).unwrap();
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        fs::remove_file(path).unwrap();
+        while parent != root {
+            fs::remove_dir(&parent).unwrap();
+            assert!(parent.pop());
+        }
+        fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn state_targets_reject_traversal_directories_and_hard_links() {
         let dir = std::env::temp_dir().join(format!(

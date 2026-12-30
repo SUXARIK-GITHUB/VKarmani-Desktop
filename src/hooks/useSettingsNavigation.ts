@@ -6,6 +6,7 @@ export function useSettingsNavigation<T extends string>(ids: readonly T[]) {
   const navRef = useRef<HTMLDivElement>(null);
   const [activeSection, setActiveSection] = useState(ids[0]);
   const lock = useRef<T | null>(null);
+  const requested = useRef<T | null>(null);
   const measureRef = useRef<(() => { sections: { id: T; top: number }[]; offset: number }) | null>(null);
   const updateRef = useRef<(() => void) | null>(null);
 
@@ -14,6 +15,7 @@ export function useSettingsNavigation<T extends string>(ids: readonly T[]) {
     const section = geometry?.sections.find(item => item.id === id);
     if (!container || !geometry || !section) return;
     lock.current = id;
+    requested.current = id;
     setActiveSection(current => current === id ? current : id);
     const top = settingsScrollTarget(section.top, geometry.offset, container.scrollHeight - container.clientHeight);
     const alreadyThere = Math.abs(container.scrollTop - top) <= 1;
@@ -55,7 +57,8 @@ export function useSettingsNavigation<T extends string>(ids: readonly T[]) {
           }
           return;
         }
-        const next = activeSettingsSection(geometry.sections, container.scrollTop, geometry.offset, container.scrollHeight - container.clientHeight);
+        const next = activeSettingsSection(geometry.sections, container.scrollTop, geometry.offset, container.scrollHeight - container.clientHeight, requested.current);
+        if (next !== requested.current) requested.current = null;
         if (next) setActiveSection(current => current === next ? current : next);
       });
     };
@@ -67,6 +70,7 @@ export function useSettingsNavigation<T extends string>(ids: readonly T[]) {
         if (event.target.closest('input,textarea,[role="radiogroup"]')) return;
         if (event.key === ' ' && event.target.closest('button')) return;
       }
+      if (event.type !== 'pointerdown') requested.current = null;
       lock.current = null; update();
     };
     const resize = () => {
@@ -91,7 +95,7 @@ export function useSettingsNavigation<T extends string>(ids: readonly T[]) {
       container.removeEventListener('scroll', update); container.removeEventListener('scrollend', scrollEnd); container.removeEventListener('wheel', interrupt);
       container.removeEventListener('pointerdown', interrupt); container.removeEventListener('keydown', interrupt);
       if (frame !== null) cancelAnimationFrame(frame);
-      measureRef.current = null; updateRef.current = null; lock.current = null;
+      measureRef.current = null; updateRef.current = null; lock.current = null; requested.current = null;
     };
   }, [ids, navigate]);
   return { containerRef, navRef, activeSection, navigate };

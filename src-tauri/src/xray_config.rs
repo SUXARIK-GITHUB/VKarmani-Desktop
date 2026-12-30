@@ -1,5 +1,35 @@
 use super::*;
 
+// Host addresses on the disposable adapter, not LAN prefixes or next hops.
+pub(crate) const TUN_GATEWAY_IPV4: &str = "172.19.0.1/32";
+pub(crate) const TUN_GATEWAY_IPV6: &str = "fdfe:dcba:9876::1/128";
+pub(crate) const TUN_MTU: u32 = 1400;
+pub(crate) const TUN_DNS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
+
+#[derive(Clone, Copy)]
+pub(crate) struct TunInterfacePlan {
+    pub(crate) ipv6_guard: bool,
+    pub(crate) adapter_dns: bool,
+}
+
+impl TunInterfacePlan {
+    pub(crate) fn gateways(self) -> &'static [&'static str] {
+        if self.ipv6_guard {
+            &[TUN_GATEWAY_IPV4, TUN_GATEWAY_IPV6]
+        } else {
+            &[TUN_GATEWAY_IPV4]
+        }
+    }
+
+    pub(crate) fn dns(self) -> &'static [&'static str] {
+        if self.adapter_dns {
+            &TUN_DNS
+        } else {
+            &[]
+        }
+    }
+}
+
 pub(crate) fn tune_outbound_for_performance(outbound: &mut Value) {
     let Some(outbound_map) = outbound.as_object_mut() else {
         return;
@@ -421,6 +451,20 @@ fn build_from_full_xray_config_template(
         .map(ToString::to_string)
         .unwrap_or_else(|| own("api"));
     let mut outbounds = config.get("outbounds")?.as_array()?.clone();
+    // Independent nodes can be untagged. Match the exact imported outbound
+    // before physical binding changes it, without rewriting another node's tag.
+    let target = if template.profile_kind.as_deref() == Some("node") {
+        outbounds
+            .iter_mut()
+            .find(|item| **item == template.outbound)?
+    } else {
+        outbounds.first_mut()?
+    };
+    let default_tag = outbound_tag(target).unwrap_or_else(|| {
+        let tag = own("default");
+        target["tag"] = json!(tag);
+        tag
+    });
     // Imported transport/mux/policy settings are not performance-tuned away.
     // TUN alone binds sockets to the observed physical address to prevent loops.
     apply_send_through_to_proxy_outbounds(&mut outbounds, send_through_ip);
@@ -430,18 +474,6 @@ fn build_from_full_xray_config_template(
                 set_client_owned_xray_field(outbound.as_object_mut()?, "sendThrough", json!(ip));
             }
         }
-    }
-    let default_tag = if template.profile_kind.as_deref() == Some("node") {
-        template.primary_outbound_tag.clone()
-    } else {
-        outbounds.first().and_then(outbound_tag)
-    }
-    .unwrap_or_else(|| own("default"));
-    if outbounds
-        .first()
-        .is_some_and(|item| outbound_tag(item).is_none())
-    {
-        outbounds[0]["tag"] = json!(default_tag);
     }
     direct_outbound["tag"] = json!(own("direct"));
     block_outbound["tag"] = json!(own("block"));
@@ -470,11 +502,34 @@ fn build_from_full_xray_config_template(
             inbound["tag"] = json!(own(&tag));
         }
     }
+    let mut strategies = config
+        .as_object()?
+        .iter()
+        .filter(|(section, _)| xray_json_field_matches(section, "routing"))
+        .filter_map(|(_, value)| value.as_object())
+        .flat_map(|routing| routing.iter())
+        .filter(|(key, _)| xray_json_field_matches(key, "domainStrategy"))
+        .peekable();
+    let has_domain_strategy = strategies.peek().is_some();
+    // With IPOnDemand the first IP matcher can resolve a sniffed Host/SNI
+    // instead of checking the packet destination. Xray loopback preserves
+    // RouteTarget and the source, but skips DNS in the nested routing pass.
+    // Scope that pass to TUN and leave provider and user domain rules intact.
+    let packet_policy = inbounds.iter().any(|item| item["protocol"] == "tun")
+        && strategies.any(|(_, value)| {
+            value
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("IPOnDemand"))
+        });
     for rule in &mut adapter_rules {
         if let Some(tags) = rule.get_mut("inboundTag").and_then(Value::as_array_mut) {
             for tag in tags {
                 if let Some(original) = tag.as_str() {
-                    *tag = json!(own(original));
+                    *tag = json!(own(if packet_policy && original == "tun-in" {
+                        "policy-tun"
+                    } else {
+                        original
+                    }));
                 }
             }
         }
@@ -492,26 +547,62 @@ fn build_from_full_xray_config_template(
             });
         }
     }
+    if packet_policy {
+        adapter_rules.insert(
+            0,
+            json!({
+                "type": "field", "inboundTag": [own("tun-in")],
+                "outboundTag": own("packet-policy"), "ruleTag": own("enter-policy")
+            }),
+        );
+        outbounds.push(json!({
+            "tag": own("packet-policy"), "protocol": "loopback",
+            "settings": { "inboundTag": own("policy-tun") }
+        }));
+    }
     let virtual_tags = [
         own("profile-socks"),
         own("profile-http"),
         own("profile-tun"),
     ];
-    for (source, target) in [
-        ("socks-in", "socks"),
-        ("http-in", "http"),
-        ("tun-in", "tun"),
-    ] {
-        outbounds.push(json!({"tag":own(&format!("dispatch-{target}")),"protocol":"loopback","settings":{"inboundTag":own(&format!("profile-{target}"))}}));
-        if source != "tun-in" {
-            adapter_rules.push(json!({"type":"field","inboundTag":[own(source)],"outboundTag":own(&format!("dispatch-{target}")),"ruleTag":own(&format!("enter-{target}"))}));
-        }
-    }
     let provider_rules = config
         .pointer("/routing/rules")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let needs_protocol = provider_rules.iter().any(|rule| {
+        rule.as_object().is_some_and(|rule| {
+            rule.iter().any(|(key, value)| {
+                xray_json_field_matches(key, "protocol")
+                    && value
+                        .as_array()
+                        .is_some_and(|protocols| !protocols.is_empty())
+            })
+        })
+    });
+    for (source, target) in [
+        ("socks-in", "socks"),
+        ("http-in", "http"),
+        ("tun-in", "tun"),
+    ] {
+        let mut settings = json!({"inboundTag": own(&format!("profile-{target}"))});
+        // Xray loopback starts a fresh session.Content, including Protocol.
+        // Repeat route-only sniffing when a provider rule needs that protocol.
+        if needs_protocol {
+            let tag = own(source);
+            if let Some(sniffing) = inbounds
+                .iter()
+                .find(|inbound| inbound["tag"] == tag)
+                .and_then(|inbound| inbound.get("sniffing"))
+            {
+                settings["sniffing"] = sniffing.clone();
+            }
+        }
+        outbounds.push(json!({"tag":own(&format!("dispatch-{target}")),"protocol":"loopback","settings":settings}));
+        if source != "tun-in" {
+            adapter_rules.push(json!({"type":"field","inboundTag":[own(source)],"outboundTag":own(&format!("dispatch-{target}")),"ruleTag":own(&format!("enter-{target}"))}));
+        }
+    }
     for mut rule in provider_rules {
         let scope = if let Some(tags) = rule.get("inboundTag").and_then(Value::as_array) {
             let mut mapped = Vec::new();
@@ -546,9 +637,9 @@ fn build_from_full_xray_config_template(
     set_client_owned_xray_field(map, "inbounds", json!(inbounds));
     set_client_owned_xray_field(map, "outbounds", json!(outbounds));
     let routing = map.entry("routing").or_insert(json!({})).as_object_mut()?;
-    routing
-        .entry("domainStrategy")
-        .or_insert(json!(domain_strategy));
+    if !has_domain_strategy {
+        routing.insert("domainStrategy".into(), json!(domain_strategy));
+    }
     set_client_owned_xray_field(routing, "rules", json!(adapter_rules));
     // Client-owned listeners and log sinks are explicit runtime adapter boundaries.
     let log = map.entry("log").or_insert(json!({})).as_object_mut()?;
@@ -556,9 +647,12 @@ fn build_from_full_xray_config_template(
         set_client_owned_xray_field(log, key, value.clone());
     }
     set_client_owned_xray_field(log, "access", json!("none"));
-    map.entry("dns").or_insert(
-        json!({"queryStrategy":dns_query_strategy,"servers":["1.1.1.1","8.8.8.8","localhost"]}),
-    );
+    if !map.keys().any(|key| xray_json_field_matches(key, "dns")) {
+        map.insert(
+            "dns".into(),
+            json!({"queryStrategy":dns_query_strategy,"servers":["1.1.1.1","8.8.8.8","localhost"]}),
+        );
+    }
     let api = map.entry("api").or_insert(json!({})).as_object_mut()?;
     set_client_owned_xray_field(api, "tag", json!(api_tag));
     api.retain(|name, _| !xray_json_field_matches(name, "listen"));
@@ -946,12 +1040,19 @@ pub(crate) fn build_xray_config_with_plan(
     }
 
     if network_mode == "tun" {
+        let interface = TunInterfacePlan {
+            ipv6_guard: true,
+            adapter_dns: plan.default_vpn,
+        };
         inbounds.push(json!({
             "tag": "tun-in",
             "protocol": "tun",
             "settings": {
                 "name": TUN_INTERFACE_NAME,
-                "MTU": 1400,
+                "MTU": TUN_MTU,
+                "gateway": interface.gateways(),
+                "dns": interface.dns(),
+                "autoSystemRoutingTable": [],
                 "userLevel": 0
             },
             "sniffing": {
@@ -973,13 +1074,6 @@ pub(crate) fn build_xray_config_with_plan(
             "ip": private_bypass_cidrs(),
             "outboundTag": "direct",
             "ruleTag": "tun-private-direct"
-        }));
-
-        routing_rules.push(json!({
-            "inboundTag": ["tun-in"],
-            "domain": ["domain:localhost", "full:localhost", "keyword:.local"],
-            "outboundTag": "direct",
-            "ruleTag": "tun-local-domain-direct"
         }));
 
         if !plan.direct_process_matches.is_empty() {
@@ -1007,11 +1101,9 @@ pub(crate) fn build_xray_config_with_plan(
         routing_rules.push(json!({"inboundTag":["tun-in"],"outboundTag":if plan.default_vpn {"proxy"} else {"direct"},"ruleTag":if plan.default_vpn {"tun-all-vpn"} else {"tun-unselected-direct"}}));
     }
 
-    let domain_strategy = if network_mode == "tun" {
-        "IPOnDemand"
-    } else {
-        "AsIs"
-    };
+    // TUN supplies the packet's destination IP. A sniffed Host/SNI, including
+    // localhost or *.local, must not grant DIRECT or replace that IP via DNS.
+    let domain_strategy = "AsIs";
 
     let direct_outbound = if let Some(ip) = send_through_ip {
         json!({
@@ -1130,6 +1222,17 @@ pub(crate) fn extract_outbound_address_and_port(
 ) -> (Option<String>, u16) {
     let default_port = 443_u16;
     let settings = template.outbound.get("settings");
+
+    // Xray's Hysteria v2 client uses one flat endpoint, not vnext/servers.
+    if template.outbound["protocol"] == "hysteria" {
+        let server = &template.outbound["settings"];
+        if template.protocol == "hysteria2" && server["version"] == 2 {
+            if let Some(port) = value_as_valid_port(&server["port"]) {
+                return (value_string_field(server, "address"), port);
+            }
+        }
+        return (None, default_port);
+    }
 
     if let Some(vnext) = settings
         .and_then(|value| value.get("vnext"))
@@ -1296,6 +1399,248 @@ pub(crate) fn default_route_snapshot() -> Result<DefaultRouteSnapshot, String> {
     read_physical_binding()
 }
 
+// Windows Xray flushes the DNS cache when applying adapter DNS. Resolving
+// the VPN peer again through that adapter can wait on the tunnel being built.
+// Only replace independent RAW VLESS dial targets for this connection.
+// The authenticated name, the subscription and all other DNS remain unchanged.
+#[cfg(any(test, target_os = "windows"))]
+mod tun_peer {
+    use super::*;
+
+    fn canonical(obj: &Value, fields: &[&str]) -> bool {
+        obj.as_object().is_some_and(|map| {
+            map.keys().all(|key| {
+                !fields
+                    .iter()
+                    .any(|field| key != *field && xray_json_field_matches(key, field))
+            })
+        })
+    }
+    fn has(obj: &Value, field: &str) -> bool {
+        obj.as_object()
+            .is_some_and(|map| map.keys().any(|name| xray_json_field_matches(name, field)))
+    }
+
+    fn simple_local(entry: &Value) -> bool {
+        canonical(entry, &["protocol", "settings", "streamSettings"])
+            && !has(entry, "proxySettings")
+            && !has(&entry["settings"], "redirect")
+            && !entry.get("streamSettings").is_some_and(|ss| {
+                !canonical(ss, &["sockopt"]) || has(&ss["sockopt"], "dialerProxy")
+            })
+            && matches!(
+                entry["protocol"].as_str(),
+                Some("freedom" | "blackhole" | "dns")
+            )
+    }
+
+    fn raw_endpoint(peer: &Value) -> Option<(&str, u16)> {
+        let stream = &peer["streamSettings"];
+        let security = match stream["security"].as_str() {
+            Some("reality") => "realitySettings",
+            Some("tls") => "tlsSettings",
+            _ => return None,
+        };
+        let Some([node]) = peer["settings"]["vnext"].as_array().map(Vec::as_slice) else {
+            return None;
+        };
+        let host = node["address"].as_str()?;
+        // A stream method or address can override the dial target. The TLS
+        // sentinel resolves dynamically and cannot supply an explicit SNI.
+        if peer["protocol"] != "vless"
+            || !matches!(stream["network"].as_str(), None | Some("" | "tcp" | "raw"))
+            || ["method", "address", "port"]
+                .iter()
+                .any(|key| has(stream, key))
+            || !stream[security]["serverName"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("fromMitm"))
+            || host.parse::<std::net::IpAddr>().is_ok()
+            || !canonical(
+                peer,
+                &[
+                    "protocol",
+                    "settings",
+                    "proxySettings",
+                    "streamSettings",
+                    "targetStrategy",
+                ],
+            )
+            || !canonical(&peer["settings"], &["vnext", "address"])
+            || !canonical(node, &["address", "port"])
+            || !canonical(stream, &["network", "security", "sockopt", security])
+            || !canonical(&stream[security], &["serverName"])
+            || peer.get("proxySettings").is_some()
+            || peer.get("targetStrategy").is_some()
+            || peer["settings"].get("address").is_some()
+            || stream["sockopt"].as_object().is_some_and(|socket| {
+                socket.keys().any(|key| {
+                    ["dialerProxy", "domainStrategy", "addressPortStrategy"]
+                        .iter()
+                        .any(|field| xray_json_field_matches(key, field))
+                })
+            })
+        {
+            return None;
+        }
+        Some((host, value_as_valid_port(&node["port"])?))
+    }
+
+    fn public_ip(addresses: &[String]) -> Option<&str> {
+        let [ip] = addresses else { return None };
+        (!is_forbidden_ipv4(ip.parse().ok()?)).then_some(ip)
+    }
+
+    // A two-peer Auto graph can bootstrap with just one additional bounded
+    // lookup. Require both peers in the same pool and no chained or local target.
+    fn auto_pair<'a>(graph: &Value, peers: &'a [Value]) -> Option<(usize, &'a str, u16)> {
+        let routing = &graph["routing"];
+        let [group] = routing["balancers"].as_array()?.as_slice() else {
+            return None;
+        };
+        let selectors = group["selector"].as_array()?;
+        let rules = routing["rules"].as_array()?;
+        if !canonical(routing, &["balancers", "rules"])
+            || !canonical(group, &["selector", "tag", "fallbackTag"])
+            || rules
+                .iter()
+                .any(|rule| !canonical(rule, &["balancerTag", "outboundTag"]))
+            || !rules.iter().any(|r| r["balancerTag"] == group["tag"])
+            || selectors
+                .iter()
+                .any(|s| s.as_str().map_or(true, str::is_empty))
+        {
+            return None;
+        }
+        let fallback = match &group["fallbackTag"] {
+            Value::Null => "",
+            tag => tag.as_str()?,
+        };
+        let mut matched_fallback = fallback.is_empty();
+        let mut other = None;
+        for (i, peer) in peers.iter().enumerate() {
+            let tag = peer["tag"].as_str()?;
+            if tag.is_empty() || !canonical(peer, &["tag"]) {
+                return None;
+            }
+            let selected = selectors
+                .iter()
+                .any(|s| s.as_str().is_some_and(|prefix| tag.starts_with(prefix)));
+            if simple_local(peer) {
+                if selected || (tag == fallback && peer["protocol"] != "blackhole") {
+                    return None;
+                }
+            } else {
+                let (host, port) = raw_endpoint(peer)?;
+                if !selected
+                    || other.is_some()
+                    || !host.contains('.')
+                    || host.len() > 253
+                    || !host.split('.').all(is_valid_domain_label)
+                    || !host.bytes().any(|c| c.is_ascii_alphabetic())
+                    || is_forbidden_remote_host_label(host)
+                {
+                    return None;
+                }
+                if i != 0 {
+                    other = Some((i, host, port));
+                }
+            }
+            matched_fallback |= tag == fallback;
+        }
+        other.filter(|_| matched_fallback)
+    }
+
+    pub(super) fn pin_tun_peer_with(
+        config: &mut Value,
+        template: &RuntimeTemplate,
+        addresses: &[String],
+        resolve: impl FnOnce(&str, u16) -> Result<Vec<String>, String>,
+    ) {
+        let Some(ip) = public_ip(addresses) else {
+            return;
+        };
+        let Some((host, _)) = raw_endpoint(&template.outbound) else {
+            return;
+        };
+        let Some(runtime) = config.get_mut("outbounds").and_then(Value::as_array_mut) else {
+            return;
+        };
+        let matches = |index: usize, peer: &Value| {
+            runtime.get(index).is_some_and(|out| {
+                let tag_matches = template.full_config.as_ref().map_or(true, |graph| {
+                    out["tag"] == peer["tag"]
+                        || (index == 0
+                            && template.profile_kind.as_deref() != Some("auto")
+                            && outbound_tag(peer).is_none()
+                            && out["tag"] == format!("{}default", adapter_namespace(graph)))
+                });
+                tag_matches
+                    && out["protocol"] == peer["protocol"]
+                    && out["settings"] == peer["settings"]
+            })
+        };
+        if !matches(0, &template.outbound) {
+            return;
+        }
+        if let Some(graph) = &template.full_config {
+            let Some(peers) = graph["outbounds"].as_array() else {
+                return;
+            };
+            if peers.first() != Some(&template.outbound)
+                || !canonical(graph, &["outbounds", "routing"])
+            {
+                return;
+            }
+            if template.profile_kind.as_deref() == Some("auto") {
+                let Some((i, name, port)) = auto_pair(graph, peers) else {
+                    return;
+                };
+                if !matches(i, &peers[i]) {
+                    return;
+                }
+                let second = if host.eq_ignore_ascii_case(name) {
+                    ip.to_owned()
+                } else {
+                    let Ok(ips) = resolve(name, port) else {
+                        return;
+                    };
+                    let Some(address) = public_ip(&ips) else {
+                        return;
+                    };
+                    address.to_owned()
+                };
+                // Both runtime entries and both DNS results are verified before
+                // either dial target changes. No other part of the graph is edited.
+                runtime[i]["settings"]["vnext"][0]["address"] = json!(second);
+            } else if !matches!(
+                template.profile_kind.as_deref(),
+                Some("configuration" | "node")
+            ) || !peers[1..].iter().all(simple_local)
+                || graph.get("routing").is_some_and(|routing| {
+                    !canonical(routing, &["balancers"])
+                        || routing
+                            .get("balancers")
+                            .is_some_and(|items| !items.as_array().is_some_and(Vec::is_empty))
+                })
+            {
+                return;
+            }
+        } else if template.profile_kind.as_deref() == Some("auto") {
+            return;
+        }
+        runtime[0]["settings"]["vnext"][0]["address"] = json!(ip);
+    }
+}
+
+#[cfg(any(test, target_os = "windows"))]
+use tun_peer::pin_tun_peer_with;
+
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) fn pin_tun_peer(config: &mut Value, template: &RuntimeTemplate, addresses: &[String]) {
+    pin_tun_peer_with(config, template, addresses, resolve_ipv4_addresses);
+}
+
 pub(crate) fn bind_tun_outbounds(config: &mut Value, interface: &str) -> Result<(), String> {
     if interface.is_empty()
         || interface == TUN_INTERFACE_NAME
@@ -1342,25 +1687,6 @@ pub(crate) fn bind_tun_outbounds(config: &mut Value, interface: &str) -> Result<
         sockopt.insert("interface".into(), json!(interface));
     }
     Ok(())
-}
-
-#[cfg(target_os = "windows")]
-pub(crate) fn find_tun_interface_index(interface_name: &str) -> Result<u32, String> {
-    owned_interface_index(interface_name)
-}
-
-#[cfg(target_os = "windows")]
-pub(crate) fn wait_for_tun_interface(interface_name: &str) -> Result<u32, String> {
-    let deadline = Instant::now() + Duration::from_secs(6);
-    loop {
-        if let Ok(index) = find_tun_interface_index(interface_name) {
-            return Ok(index);
-        }
-        if Instant::now() >= deadline {
-            return Err("TUN interface deadline exceeded".into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 #[cfg(test)]
@@ -1463,6 +1789,114 @@ mod fragment_compat_tests {
             "../../tests/fixtures/xray/fragment-compat.json"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn tun_host_addresses_and_dns_follow_adapter_policy_without_core_routes() {
+        let mut source = fixture();
+        source.as_object_mut().unwrap().remove("dns");
+        let provider_dns = json!({"servers":["9.9.9.9"], "queryStrategy":"UseIPv4"});
+        source["DNS"] = provider_dns.clone();
+        source["routing"]["domainStrategy"] = json!("IPOnDemand");
+        let input = template(source);
+        for (mode, default_vpn) in [("tun", true), ("tun", false), ("proxy", false)] {
+            let plan = SplitTunnelRulePlan {
+                process_matches: vec!["synthetic".into()],
+                direct_process_matches: vec![],
+                resolved_apps: 1,
+                resolved_services: 0,
+                skipped_notes: vec![],
+                default_vpn,
+            };
+            let (runtime, _, _) =
+                build_xray_config_with_plan(&input, mode, "ipv4", None, Some(plan), None, None)
+                    .unwrap();
+            let tun = runtime["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["protocol"] == "tun");
+            if mode == "tun" {
+                let settings = &tun.unwrap()["settings"];
+                assert_eq!(
+                    settings["gateway"],
+                    json!([TUN_GATEWAY_IPV4, TUN_GATEWAY_IPV6])
+                );
+                assert_eq!(settings["MTU"], TUN_MTU);
+                assert_eq!(settings["autoSystemRoutingTable"], json!([]));
+                assert!(settings.get("autoSystemWfpBlockLeak").is_none());
+                assert_eq!(
+                    settings["dns"],
+                    if default_vpn {
+                        json!(TUN_DNS)
+                    } else {
+                        json!([])
+                    }
+                );
+            } else {
+                assert!(tun.is_none());
+            }
+            assert_eq!(runtime["DNS"], provider_dns);
+            assert!(runtime.get("dns").is_none());
+            assert_eq!(runtime["routing"]["domainStrategy"], "IPOnDemand");
+        }
+        assert_eq!(
+            TunInterfacePlan {
+                ipv6_guard: false,
+                adapter_dns: false
+            }
+            .gateways(),
+            &[TUN_GATEWAY_IPV4]
+        );
+    }
+
+    #[test]
+    fn provider_protocol_rules_preserve_sniffing_at_the_second_routing_pass() {
+        let mut source = fixture();
+        for mode in ["proxy", "tun"] {
+            for needs_protocol in [false, true] {
+                source["routing"]["rules"] = if needs_protocol {
+                    json!([{"type":"field","Protocol":["http"],"outboundTag":"pool-raw"}])
+                } else {
+                    json!([{"type":"field","network":"tcp","outboundTag":"pool-raw"}])
+                };
+                let (runtime, _, _) = build_xray_config(
+                    &template(source.clone()),
+                    mode,
+                    "ipv4",
+                    None,
+                    &[],
+                    None,
+                    None,
+                )
+                .unwrap();
+                let inbounds = runtime["inbounds"].as_array().unwrap();
+                let outbounds = runtime["outbounds"].as_array().unwrap();
+                for ingress in ["socks", "http", "tun"] {
+                    let suffix = format!("vkarmani.dispatch-{ingress}");
+                    let outbound = outbounds
+                        .iter()
+                        .find(|item| {
+                            item["protocol"] == "loopback"
+                                && item["tag"]
+                                    .as_str()
+                                    .is_some_and(|tag| tag.ends_with(&suffix))
+                        })
+                        .expect("client dispatch outbound");
+                    let inbound = inbounds.iter().find(|inbound| {
+                        inbound["tag"]
+                            .as_str()
+                            .is_some_and(|tag| tag.ends_with(&format!("{ingress}-in")))
+                    });
+                    if let Some(inbound) = inbound.filter(|_| needs_protocol) {
+                        assert_eq!(outbound["settings"]["sniffing"], inbound["sniffing"]);
+                        assert_eq!(outbound["settings"]["sniffing"]["routeOnly"], true);
+                    } else {
+                        assert!(outbound["settings"].get("sniffing").is_none());
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn ordered_masks_and_reality_remain_unchanged_in_proxy_and_tun() {
@@ -1579,6 +2013,573 @@ mod fragment_compat_tests {
                 .unwrap();
             assert!(error.contains("realitySettings.spiderX"));
             assert!(!error.contains("private"));
+        }
+    }
+
+    #[test]
+    fn tun_ip_rules_use_the_original_destination_with_route_only_sniffing() {
+        let mut input = template(fixture());
+        for full in [true, false] {
+            if !full {
+                input.full_config = None;
+            }
+            let (runtime, _, _) =
+                build_xray_config(&input, "tun", "ipv4", None, &[], None, None).unwrap();
+            let tun = runtime["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|inbound| inbound["protocol"] == "tun")
+                .unwrap();
+            assert_eq!(tun["sniffing"]["routeOnly"], true);
+            assert_eq!(runtime["routing"]["domainStrategy"], "AsIs");
+        }
+    }
+
+    fn raw_auto_pair() -> Value {
+        let mut graph = fixture();
+        let mut first = graph["outbounds"][0].clone();
+        first["settings"]["vnext"][0]["address"] = json!("one.example");
+        let mut second = first.clone();
+        second["tag"] = json!("pool-second");
+        second["settings"]["vnext"][0]["address"] = json!("two.example");
+        second["settings"]["vnext"][0]["port"] = json!(8443);
+        second["streamSettings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("finalmask");
+        graph["outbounds"] = json!([
+            first,
+            {"tag": "direct", "protocol": "freedom", "settings": {}},
+            second,
+            {"tag": "drop", "protocol": "blackhole"}
+        ]);
+        graph["routing"]["balancers"][0]["fallbackTag"] = json!("drop");
+        graph
+    }
+
+    #[test]
+    fn tun_peer_recognizes_the_generated_default_tag_for_an_ordinary_node() {
+        for tag in [None, Some("")] {
+            let mut first = raw_auto_pair()["outbounds"][0].clone();
+            if let Some(value) = tag {
+                first["tag"] = json!(value);
+            } else {
+                first.as_object_mut().unwrap().remove("tag");
+            }
+            let source = json!({"outbounds":[first],"routing":{"rules":[]}});
+            let mut input = template(source.clone());
+            input.primary_outbound_tag = None;
+            input.profile_kind = Some("configuration".into());
+            validate_runtime_template(&input).unwrap();
+            let (mut cfg, _, _) =
+                build_xray_config(&input, "tun", "ipv4", Some("192.0.2.1"), &[], None, None)
+                    .unwrap();
+            bind_tun_outbounds(&mut cfg, "Ethernet").unwrap();
+            let mut expected = cfg.clone();
+            expected["outbounds"][0]["settings"]["vnext"][0]["address"] = json!("9.9.9.9");
+            pin_tun_peer(&mut cfg, &input, &["9.9.9.9".to_string()]);
+            assert_eq!(
+                cfg["outbounds"][0]["settings"]["vnext"][0]["address"],
+                "9.9.9.9"
+            );
+            assert_eq!(cfg, expected);
+            assert_eq!(input.full_config.as_ref(), Some(&source));
+        }
+    }
+
+    #[test]
+    fn tun_peer_bootstraps_both_explicit_sni_auto_dials_as_one_change() {
+        let graph = raw_auto_pair();
+        let input = template(graph.clone());
+        validate_runtime_template(&input).unwrap();
+        let (mut cfg, _, _) =
+            build_xray_config(&input, "tun", "ipv4", Some("192.0.2.1"), &[], None, None).unwrap();
+        bind_tun_outbounds(&mut cfg, "Ethernet").unwrap();
+        let mut expected = cfg.clone();
+        expected["outbounds"][0]["settings"]["vnext"][0]["address"] = json!("9.9.9.9");
+        expected["outbounds"][2]["settings"]["vnext"][0]["address"] = json!("8.8.4.4");
+        pin_tun_peer_with(&mut cfg, &input, &["9.9.9.9".into()], |host, port| {
+            assert_eq!((host, port), ("two.example", 8443));
+            Ok(vec!["8.8.4.4".into()])
+        });
+        assert_eq!(
+            cfg["outbounds"][0]["settings"]["vnext"][0]["address"],
+            "9.9.9.9"
+        );
+        assert_eq!(
+            cfg["outbounds"][2]["settings"]["vnext"][0]["address"],
+            "8.8.4.4"
+        );
+        assert_eq!(cfg, expected);
+        assert_eq!(input.full_config.as_ref(), Some(&graph));
+    }
+
+    #[test]
+    fn tun_peer_never_partly_rewrites_an_ambiguous_auto_graph() {
+        let graph = raw_auto_pair();
+        let input = template(graph.clone());
+        let first = &["9.9.9.9".to_string()];
+        for result in [
+            Err("DNS_TIMEOUT".into()),
+            Ok(vec![]),
+            Ok(vec!["9.9.9.10".into(), "8.8.4.4".into()]),
+            Ok(vec!["192.168.1.1".into()]),
+            Ok(vec!["::1".into()]),
+        ] {
+            let mut cfg = graph.clone();
+            pin_tun_peer_with(&mut cfg, &input, first, |_, _| result);
+            assert_eq!(cfg, graph);
+        }
+        let no_query = |_: &str, _: u16| panic!("unexpected lookup");
+        for (path, key, value) in [
+            ("/routing/balancers/0", "selector", json!(["pool-raw"])),
+            ("/routing/balancers/0", "selector", json!(["pool-", "dir"])),
+            ("/routing/balancers/0", "fallbackTag", json!("direct")),
+            ("/routing/balancers/0", "Selector", json!([""])),
+            ("/routing/rules/1", "balancertag", json!("other")),
+            ("/routing/rules/1", "OutboundTag", json!("direct")),
+            (
+                "/outbounds/1/settings",
+                "Redirect",
+                json!("other.example:443"),
+            ),
+            ("/outbounds/2", "proxySettings", json!({"tag":"pool-raw"})),
+            (
+                "/outbounds/2/streamSettings",
+                "sockopt",
+                json!({"DialerProxy":"direct"}),
+            ),
+            ("/outbounds/2/streamSettings", "method", json!("ws")),
+            (
+                "/outbounds/2/streamSettings",
+                "address",
+                json!("other.example"),
+            ),
+            (
+                "/outbounds/2/streamSettings/realitySettings",
+                "serverName",
+                json!(""),
+            ),
+            (
+                "/outbounds/2/settings/vnext/0",
+                "address",
+                json!("router.lan"),
+            ),
+            ("/outbounds/2/settings/vnext/0", "address", json!("single")),
+            ("/outbounds/2/settings/vnext/0", "Port", json!(123)),
+        ] {
+            let mut original = graph.clone();
+            original.pointer_mut(path).unwrap()[key] = value;
+            let mut runtime = original.clone();
+            pin_tun_peer_with(&mut runtime, &template(original.clone()), first, no_query);
+            assert_eq!(runtime, original, "{path} {key}");
+        }
+        let mut reordered = graph.clone();
+        reordered["outbounds"].as_array_mut().unwrap().swap(1, 2);
+        let mut runtime = reordered.clone();
+        pin_tun_peer_with(&mut runtime, &input, first, no_query);
+        assert_eq!(runtime, reordered);
+    }
+
+    #[test]
+    fn tun_peer_uses_its_preflight_address_without_changing_tls_or_subscription() {
+        let mut source = fixture();
+        source["outbounds"].as_array_mut().unwrap().truncate(1);
+        source["routing"] = json!({"rules":[]});
+        let peer = &mut source["outbounds"][0];
+        peer["settings"]["vnext"][0]["address"] = json!("transport.example");
+        peer["streamSettings"]["realitySettings"]["serverName"] = json!("front.example");
+        let mut input = template(source.clone());
+        input.full_config = None;
+        input.profile_kind = Some("node".into());
+        let policy = SplitTunnelRulePlan {
+            process_matches: vec![],
+            direct_process_matches: vec![],
+            resolved_apps: 0,
+            resolved_services: 0,
+            skipped_notes: vec![],
+            default_vpn: true,
+        };
+        let (mut runtime, plan, _) = build_xray_config_with_plan(
+            &input,
+            "tun",
+            "ipv4",
+            Some("192.0.2.1"),
+            Some(policy),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(plan.default_vpn);
+        let mut expected = runtime.clone();
+        let path = "/outbounds/0/settings/vnext/0/address";
+        assert_eq!(expected.pointer(path).unwrap(), "transport.example");
+        *expected.pointer_mut(path).unwrap() = json!("9.9.9.9");
+        bind_tun_outbounds(&mut expected, "Ethernet").unwrap();
+        bind_tun_outbounds(&mut runtime, "Ethernet").unwrap();
+        pin_tun_peer(&mut runtime, &input, &["9.9.9.9".to_string()]);
+        assert_eq!(runtime.pointer(path).unwrap(), "9.9.9.9");
+        assert_eq!(runtime, expected);
+        assert!(input.full_config.is_none());
+        assert_eq!(input.outbound, source["outbounds"][0]);
+    }
+
+    #[test]
+    fn tun_peer_leaves_ambiguous_names_transports_and_graphs_to_xray() {
+        let baseline = fixture();
+        let mut input = template(baseline.clone());
+        input.profile_kind = Some("node".into());
+        input.full_config = None;
+        let old = input.outbound.clone();
+        let check = |t: &RuntimeTemplate, ips: &[&str]| {
+            let original = json!({"outbounds":[t.outbound.clone()]});
+            let mut cfg = original.clone();
+            pin_tun_peer(
+                &mut cfg,
+                t,
+                &ips.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
+            );
+            assert_eq!(cfg, original);
+        };
+        check(&input, &["127.0.0.1"]);
+        check(&input, &["9.9.9.9", "8.8.8.8"]);
+        let one = &["9.9.9.9"];
+        for (parent, name, value) in [
+            ("/streamSettings/realitySettings", "serverName", json!("")),
+            ("/streamSettings", "network", json!("ws")),
+            ("/streamSettings", "sockopt", json!({"DialerProxy":"other"})),
+            ("", "proxySettings", json!({"tag":"other"})),
+            ("/settings/vnext/0", "Address", json!("alias.example")),
+            (
+                "/settings",
+                "vnext",
+                json!([old["settings"]["vnext"][0], old["settings"]["vnext"][0]]),
+            ),
+        ] {
+            input.outbound = old.clone();
+            input.outbound.pointer_mut(parent).unwrap()[name] = value;
+            check(&input, one);
+        }
+        input.outbound = old;
+        input.full_config = Some(baseline);
+        check(&input, one);
+        input.full_config = None;
+        input.profile_kind = Some("auto".into());
+        check(&input, one);
+    }
+
+    #[test]
+    fn tun_peer_does_not_override_transport_selection_or_a_chained_graph() {
+        let mut input = template(fixture());
+        input.profile_kind = Some("configuration".into());
+        let target = input.outbound["tag"].clone();
+        let mut changed = Vec::new();
+        for (case, stream, tail) in [
+            (
+                "method",
+                json!({"network":"raw","method":"ws","security":"tls","tlsSettings":{"serverName":"front.example"}}),
+                json!({}),
+            ),
+            (
+                "alias",
+                json!({"Method":"ws","security":"tls","tlsSettings":{"serverName":"front.example"}}),
+                json!({}),
+            ),
+            (
+                "dynamic",
+                json!({"network":"tcp","security":"tls","tlsSettings":{"serverName":"fromMITM"}}),
+                json!({}),
+            ),
+            (
+                "proxy",
+                json!(null),
+                json!({"proxySettings":{"tag":target}}),
+            ),
+            (
+                "chain",
+                json!(null),
+                json!({"streamSettings":{"sockopt":{"dialerProxy":target}}}),
+            ),
+            (
+                "chain_alias",
+                json!(null),
+                json!({"StreamSettings":{"sockopt":{"dialerProxy":target}}}),
+            ),
+            (
+                "redirect",
+                json!(null),
+                json!({"settings":{"Redirect":"127.0.0.1:8080"}}),
+            ),
+        ] {
+            input.outbound = fixture()["outbounds"][0].clone();
+            if !stream.is_null() {
+                input.outbound["streamSettings"] = stream;
+            }
+            let mut direct = json!({"protocol":"freedom","tag":"direct"});
+            direct
+                .as_object_mut()
+                .unwrap()
+                .extend(tail.as_object().unwrap().clone());
+            let source = json!({"outbounds":[input.outbound,direct]});
+            input.full_config = Some(source.clone());
+            validate_runtime_template(&input).unwrap();
+            let mut output = source.clone();
+            pin_tun_peer(&mut output, &input, &["9.9.9.9".to_string()]);
+            if output != source {
+                changed.push(case);
+            }
+        }
+        assert_eq!(changed, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn tun_peer_bootstraps_the_same_server_in_an_ordinary_full_config() {
+        let mut source = fixture();
+        source["outbounds"].as_array_mut().unwrap().truncate(1);
+        source["outbounds"][0]["settings"]["vnext"][0]["address"] = json!("transport.example");
+        source["outbounds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"protocol":"freedom","tag":"direct","settings":{}}));
+        source["routing"] = json!({"domainStrategy":"IPOnDemand","rules":[{"type":"field","ip":["geoip:private"],"outboundTag":"direct"}]});
+        source["dns"] = json!({"servers":["1.1.1.1"]});
+        source.as_object_mut().unwrap().remove("burstObservatory");
+        let mut input = template(source.clone());
+        input.profile_kind = Some("configuration".into());
+        validate_runtime_template(&input).unwrap();
+        let (mut cfg, _, _) =
+            build_xray_config(&input, "tun", "ipv4", Some("192.0.2.1"), &[], None, None).unwrap();
+        bind_tun_outbounds(&mut cfg, "Ethernet").unwrap();
+        let mut target = cfg.clone();
+        let path = "/outbounds/0/settings/vnext/0/address";
+        assert_eq!(cfg.pointer(path).unwrap(), "transport.example");
+        *target.pointer_mut(path).unwrap() = json!("9.9.9.9");
+        pin_tun_peer(&mut cfg, &input, &["9.9.9.9".to_string()]);
+        assert_eq!(cfg.pointer(path).unwrap(), "9.9.9.9");
+        assert_eq!(cfg, target);
+        assert_eq!(input.full_config.as_ref(), Some(&source));
+        let original = json!({"outbounds":[input.outbound.clone()]});
+        for variant in ["balancer", "alias", "chain", "mismatch"] {
+            let mut cfg = original.clone();
+            let mut graph = source.clone();
+            match variant {
+                "balancer" => {
+                    graph["routing"]["balancers"] = json!([{"tag":"other","selector":["proxy"]}])
+                }
+                "alias" => graph["Routing"] = json!({"Balancers":[{}]}),
+                "chain" => graph["outbounds"][1]["protocol"] = json!("vless"),
+                _ => {
+                    graph["outbounds"][0]["settings"]["vnext"][0]["address"] =
+                        json!("another.example")
+                }
+            }
+            input.full_config = Some(graph);
+            pin_tun_peer(&mut cfg, &input, &["9.9.9.9".to_string()]);
+            assert_eq!(cfg, original, "{variant}");
+        }
+    }
+
+    #[test]
+    fn tun_ip_on_demand_checks_packet_policy_before_profile_dns() {
+        for (section, field) in [("routing", "domainStrategy"), ("Routing", "DOMAINSTRATEGY")] {
+            let mut source = fixture();
+            source[section][field] = json!("ipOnDemand");
+            let input = template(source.clone());
+            let exclusions = RoutingExclusionSettingsPayload {
+                enabled: true,
+                domains: vec!["allowed.example".into()],
+                ips: vec!["192.0.2.23".into()],
+                ..Default::default()
+            };
+            for mode in ["tun", "proxy"] {
+                let (runtime, _, _) =
+                    build_xray_config(&input, mode, "ipv4", None, &[], Some(&exclusions), None)
+                        .unwrap();
+                assert_eq!(input.full_config.as_ref(), Some(&source));
+                assert_eq!(runtime[section][field], "ipOnDemand");
+                let rules = runtime["routing"]["rules"].as_array().unwrap();
+                let hops = runtime["outbounds"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|o| o["tag"] == "__vkarmani.packet-policy")
+                    .collect::<Vec<_>>();
+                if mode == "proxy" {
+                    assert!(hops.is_empty());
+                    continue;
+                }
+                assert_eq!(hops.len(), 1);
+                assert_eq!(hops[0]["protocol"], "loopback");
+                let tag = &hops[0]["settings"]["inboundTag"];
+                assert_eq!(tag, "__vkarmani.policy-tun");
+                assert_eq!(rules[0]["inboundTag"], json!(["__vkarmani.tun-in"]));
+                assert_eq!(rules[0]["outboundTag"], hops[0]["tag"]);
+                assert!(rules[0].get("ip").is_none());
+                for name in [
+                    "user-domain-direct",
+                    "user-ip-direct",
+                    "tun-private-direct",
+                    "tun-default-ipv6-guard",
+                    "tun-all-vpn",
+                ] {
+                    let rule = rules.iter().find(|r| r["ruleTag"] == name).unwrap();
+                    assert!(
+                        rule["inboundTag"].as_array().unwrap().contains(tag),
+                        "{name}"
+                    );
+                    assert_ne!(rule["outboundTag"], hops[0]["tag"]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tun_local_bypass_requires_local_ip_not_a_sniffed_host() {
+        let input = template(fixture());
+        let exclusions = RoutingExclusionSettingsPayload {
+            enabled: true,
+            domains: vec!["allowed.example".into()],
+            ips: vec!["192.0.2.23".into()],
+            ..Default::default()
+        };
+        for policy in ["all", "selected", "exclude"] {
+            let entries = [SplitTunnelEntryPayload {
+                kind: "app".into(),
+                value: "synthetic.exe".into(),
+                enabled: true,
+                policy: (policy == "exclude").then(|| "DIRECT".into()),
+            }];
+            let plan = build_split_tunnel_rule_plan_for_mode(&entries, policy).unwrap();
+            let (runtime, _, _) = build_xray_config_with_plan(
+                &input,
+                "tun",
+                "ipv4",
+                None,
+                Some(plan),
+                Some(&exclusions),
+                None,
+            )
+            .unwrap();
+            let rules = runtime["routing"]["rules"].as_array().unwrap();
+            let tun_rules: Vec<_> = rules
+                .iter()
+                .filter(|rule| {
+                    rule["inboundTag"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tag| tag == "__vkarmani.tun-in")
+                })
+                .collect();
+            let bypass = tun_rules
+                .iter()
+                .find(|rule| rule["ruleTag"] == "tun-private-direct")
+                .unwrap();
+            assert_eq!(bypass["outboundTag"], "__vkarmani.direct");
+            let private = bypass["ip"].as_array().unwrap();
+            for cidr in ["127.0.0.0/8", "192.168.0.0/16", "::1/128"] {
+                assert!(private.contains(&json!(cidr)));
+            }
+            assert!(tun_rules
+                .iter()
+                .any(|rule| rule["ip"] == json!(["192.0.2.23"])));
+            // Even a genuine *.local Host/SNI does not prove that the IP is local.
+            let domains: Vec<_> = tun_rules
+                .iter()
+                .filter_map(|rule| rule.get("domain"))
+                .collect();
+            assert_eq!(domains, vec![&json!(["domain:allowed.example"])]);
+        }
+    }
+
+    #[test]
+    fn provider_domain_strategy_survives_case_insensitive_xray_decoding() {
+        for key in ["routing", "Routing"] {
+            let mut source = fixture();
+            source[key]["DOMAINSTRATEGY"] = json!("IPIfNonMatch");
+            let input = template(source);
+            for mode in ["proxy", "tun"] {
+                let (runtime, _, _) =
+                    build_xray_config(&input, mode, "ipv4", None, &[], None, None).unwrap();
+                assert_eq!(runtime[key]["DOMAINSTRATEGY"], "IPIfNonMatch");
+                assert!(runtime["routing"].get("domainStrategy").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn hysteria2_tun_endpoint_uses_the_xray_v2_server_fields() {
+        let mut input = template(json!({"outbounds":[{
+            "protocol":"hysteria", "settings":{"version":2, "address":"hy.example.invalid", "port":8443}
+        }]}));
+        input.protocol = "hysteria2".into();
+        input.primary_outbound_tag = None;
+        validate_runtime_template(&input).unwrap();
+        assert_eq!(
+            extract_outbound_address_and_port(&input),
+            (Some("hy.example.invalid".into()), 8443)
+        );
+        input.full_config = None;
+        input.outbound["settings"]["port"] = json!(0);
+        assert_eq!(extract_outbound_address_and_port(&input).0, None);
+        input.outbound["settings"]["port"] = json!(8443);
+        input.outbound["settings"]["version"] = json!(1);
+        assert_eq!(extract_outbound_address_and_port(&input).0, None);
+        input.outbound["settings"]["version"] = json!(2);
+        input.outbound["protocol"] = json!("vless");
+        assert_eq!(extract_outbound_address_and_port(&input).0, None);
+    }
+
+    #[test]
+    fn independent_nodes_with_missing_tags_use_only_the_selected_outbound() {
+        for (first, second) in [(None, None), (None, Some("b")), (Some("a"), None)] {
+            let mut source = fixture();
+            source["routing"] = json!({"rules":[]});
+            source["outbounds"].as_array_mut().unwrap().truncate(2);
+            for (outbound, tag) in source["outbounds"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .zip([first, second])
+            {
+                if let Some(tag) = tag {
+                    outbound["tag"] = json!(tag);
+                } else {
+                    outbound.as_object_mut().unwrap().remove("tag");
+                }
+            }
+            let mut input = template(source.clone());
+            input.profile_kind = Some("node".into());
+            for selected in [0, 1, 0] {
+                input.outbound = source["outbounds"][selected].clone();
+                input.primary_outbound_tag = outbound_tag(&input.outbound);
+                validate_runtime_template(&input).unwrap();
+                for (mode, bind) in [("proxy", None), ("tun", Some("192.0.2.20"))] {
+                    let (runtime, _, _) =
+                        build_xray_config(&input, mode, "ipv4", bind, &[], None, None).unwrap();
+                    let fallback = runtime["routing"]["rules"]
+                        .as_array()
+                        .unwrap()
+                        .last()
+                        .unwrap();
+                    let target = &fallback["outboundTag"];
+                    let outbounds = runtime["outbounds"].as_array().unwrap();
+                    assert_eq!(&outbounds[selected]["tag"], target);
+                    assert_eq!(
+                        outbounds
+                            .iter()
+                            .filter(|outbound| &outbound["tag"] == target)
+                            .count(),
+                        1
+                    );
+                    assert_eq!(outbounds[selected]["settings"], input.outbound["settings"]);
+                    assert_eq!(outbounds[selected]["sendThrough"].as_str(), bind);
+                    assert_eq!(input.full_config.as_ref(), Some(&source));
+                }
+            }
+            input.outbound["settings"]["vnext"][0]["port"] = json!(9443);
+            assert!(build_xray_config(&input, "tun", "ipv4", None, &[], None, None).is_err());
         }
     }
 
@@ -1768,14 +2769,27 @@ mod fragment_compat_tests {
                         .iter()
                         .find(|v| v["protocol"] == "tun")
                         .unwrap()["settings"];
-                    for option in ["autoSystemRoutingTable", "autoSystemWfpBlockLeak", "dns"] {
-                        assert!(
-                            settings.get(option).is_none(),
-                            "unexpected Xray-owned option {option}"
-                        );
-                    }
+                    assert_eq!(settings["autoSystemRoutingTable"], json!([]));
+                    assert!(settings.get("autoSystemWfpBlockLeak").is_none());
                 }
                 let compiled = compile_without_starting(&runtime).unwrap();
+                if mode == "tun" {
+                    let tun = compiled["inbound"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|inbound| &inbound["proxySettings"])
+                        .find(|settings| settings["_TypedMessage_"] == "xray.proxy.tun.Config")
+                        .unwrap();
+                    assert_eq!(tun["gateway"], json!([TUN_GATEWAY_IPV4, TUN_GATEWAY_IPV6]));
+                    assert_eq!(tun["MTU"], TUN_MTU);
+                    if policy == "selected" {
+                        assert!(tun.get("DNS").is_none());
+                    } else {
+                        assert_eq!(tun["DNS"], json!(TUN_DNS));
+                    }
+                    assert!(tun.get("autoSystemRoutingTable").is_none());
+                }
                 if chain.is_some() {
                     assert_eq!(
                         runtime["outbounds"][1]["streamSettings"]["sockopt"]["dialerProxy"],
@@ -1853,13 +2867,14 @@ mod fragment_compat_tests {
         let (entry_port, exit_port, target_port) = (port(&entry), port(&exit), port(&target));
         let source = json!({
             "outbounds": [
+                {"tag":"provider-deny","protocol":"blackhole"},
                 {"tag":"exit","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":exit_port}]},
                  "proxySettings":{"tag":"entry","transportLayer":true}},
                 {"tag":"entry","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":entry_port}]}}
             ],
             "routing": {
                 "balancers":[{"tag":"synthetic-auto","selector":["exit"],"strategy":{"type":"random"}}],
-                "rules":[{"type":"field","network":"tcp,udp","balancerTag":"synthetic-auto"}]
+                "rules":[{"type":"field","protocol":["http"],"balancerTag":"synthetic-auto"}]
             },
             "policy":{"system":{"statsInboundUplink":false,"statsInboundDownlink":false}}
         });

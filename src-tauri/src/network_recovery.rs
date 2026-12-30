@@ -26,6 +26,32 @@ pub(crate) enum OwnedRecoveryOutcome<T> {
     Started,
     Failed(Box<(T, String)>),
 }
+
+pub(crate) fn same_tun_physical_binding(
+    a: &DefaultRouteSnapshot,
+    b: &DefaultRouteSnapshot,
+) -> bool {
+    // DNS observations are retained for diagnostics, but rebind_tun_config
+    // consumes only the physical path. Xray/Windows resolve using live DNS.
+    a.interface_index == b.interface_index
+        && a.interface_luid == b.interface_luid
+        && a.interface_alias == b.interface_alias
+        && a.source_ip == b.source_ip
+        && a.next_hop == b.next_hop
+}
+
+pub(crate) fn confirm_tun_physical_binding(
+    expected: Option<&DefaultRouteSnapshot>,
+    observed: Result<DefaultRouteSnapshot, String>,
+) -> Result<(), String> {
+    let expected = expected.ok_or("NETWORK_TUN_BINDING_UNAVAILABLE")?;
+    let observed = observed?;
+    if !same_tun_physical_binding(expected, &observed) {
+        return Err("NETWORK_TUN_BINDING_CHANGED".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn run_owned_recovery<T>(
     mut runtime: T,
     stop: impl FnOnce(&mut T) -> bool,
@@ -52,7 +78,8 @@ pub(crate) struct PhysicalRecoveryPolicy {
 }
 impl PhysicalRecoveryPolicy {
     pub(crate) fn record_suspend_clock(&mut self, total_ms: Option<u64>) {
-        self.clock_authoritative = total_ms.is_some();
+        // A cumulative clock can explain a gap only if both endpoints are known.
+        self.clock_authoritative = total_ms.is_some() && self.suspend_clock.is_some();
         if let (Some(prior), Some(current)) = (self.suspend_clock, total_ms) {
             if current.saturating_sub(prior) >= SUSPEND_CLOCK_TOLERANCE_MS {
                 self.resume_pending = true;
@@ -92,14 +119,15 @@ impl PhysicalRecoveryPolicy {
             self.candidate = None;
             return false;
         };
-        if &observed == active && !self.resume_pending {
+        if same_tun_physical_binding(active, &observed) && !self.resume_pending {
             self.candidate = None;
             return false;
         }
         match &self.candidate {
             Some((prior, since))
-                if prior == &observed && now.saturating_sub(*since) >= STABLE_MS => {}
-            Some((prior, _)) if prior == &observed => return false,
+                if same_tun_physical_binding(prior, &observed)
+                    && now.saturating_sub(*since) >= STABLE_MS => {}
+            Some((prior, _)) if same_tun_physical_binding(prior, &observed) => return false,
             _ => {
                 self.candidate = Some((observed, now));
                 return false;
@@ -259,6 +287,28 @@ mod tests {
         }
     }
     #[test]
+    fn publication_rejects_missing_and_stale_physical_socket_bindings() {
+        let expected = binding();
+        assert!(confirm_tun_physical_binding(Some(&expected), Ok(expected.clone())).is_ok());
+        assert!(confirm_tun_physical_binding(None, Ok(expected.clone())).is_err());
+        assert!(
+            confirm_tun_physical_binding(Some(&expected), Err("NETWORK_ROUTE_CHANGED".into()))
+                .is_err()
+        );
+        let mut renamed = expected.clone();
+        renamed.interface_alias.push_str(" 2");
+        let mut recycled = expected.clone();
+        recycled.interface_luid += 1;
+        let mut dhcp = expected.clone();
+        dhcp.source_ip = "192.0.2.13".into();
+        for changed in [renamed, recycled, dhcp] {
+            assert_eq!(
+                confirm_tun_physical_binding(Some(&expected), Ok(changed)).unwrap_err(),
+                "NETWORK_TUN_BINDING_CHANGED"
+            );
+        }
+    }
+    #[test]
     fn physical_changes_debounce_and_rate_limit_across_new_runtime_epochs() {
         let active = binding();
         let mut changed = active.clone();
@@ -310,16 +360,70 @@ mod tests {
         assert!(!policy.observe(3_628_000, 2, &active, Some(active.clone()))); // Cooldown.
     }
     #[test]
-    fn dhcp_dns_gateway_luid_and_alias_each_require_fresh_stable_observation() {
+    fn missing_suspend_endpoint_uses_gap_fallback_only_for_the_affected_interval() {
         let active = binding();
-        for change in 0..6 {
+        for (prior, current, expected) in [
+            (None, Some(42), true),
+            (Some(42), None, true),
+            (None, None, true),
+            (Some(41), Some(42), false),
+        ] {
+            let mut policy = PhysicalRecoveryPolicy::default();
+            let gap = RESUME_GAP_MS * 2;
+            policy.record_suspend_clock(prior);
+            assert!(!policy.observe(0, 1, &active, Some(active.clone())));
+            policy.record_suspend_clock(current);
+            assert!(!policy.observe(gap, 1, &active, Some(active.clone())));
+            policy.record_suspend_clock(Some(43));
+            assert_eq!(
+                policy.observe(gap + STABLE_MS, 1, &active, Some(active.clone())),
+                expected
+            );
+            policy.record_suspend_clock(Some(44));
+            let later = gap + STABLE_MS + COOLDOWN_MS + RESUME_GAP_MS;
+            assert!(!policy.observe(later, 1, &active, Some(active.clone())));
+            policy.record_suspend_clock(Some(45));
+            assert!(!policy.observe(later + STABLE_MS, 1, &active, Some(active.clone())));
+        }
+    }
+
+    #[test]
+    fn missing_suspend_endpoint_does_not_cross_epochs_or_promote_an_unstable_route() {
+        let active = binding();
+        let mut policy = PhysicalRecoveryPolicy::default();
+        policy.record_suspend_clock(None);
+        assert!(!policy.observe(0, 1, &active, None));
+        policy.record_suspend_clock(Some(10));
+        assert!(!policy.observe(RESUME_GAP_MS, 2, &active, Some(active.clone())));
+        assert!(!policy.observe(RESUME_GAP_MS + STABLE_MS, 2, &active, Some(active.clone())));
+        policy.record_suspend_clock(None);
+        assert!(!policy.observe(RESUME_GAP_MS * 3, 2, &active, None));
+        policy.record_suspend_clock(Some(15));
+        assert!(!policy.observe(RESUME_GAP_MS * 4, 2, &active, Some(active.clone())));
+        assert!(!policy.observe(
+            RESUME_GAP_MS * 4 + STABLE_MS - 1,
+            2,
+            &active,
+            Some(active.clone())
+        ));
+        assert!(policy.observe(
+            RESUME_GAP_MS * 4 + STABLE_MS,
+            2,
+            &active,
+            Some(active.clone())
+        ));
+    }
+
+    #[test]
+    fn dhcp_gateway_luid_and_alias_each_require_fresh_stable_observation() {
+        let active = binding();
+        for change in 0..5 {
             let mut next = active.clone();
             match change {
                 0 => next.source_ip = "192.0.2.14".into(),
-                1 => next.dns_servers = vec!["192.0.2.54".into()],
-                2 => next.next_hop = "192.0.2.2".into(),
-                3 => next.interface_luid = 1313,
-                4 => next.interface_index = 13,
+                1 => next.next_hop = "192.0.2.2".into(),
+                2 => next.interface_luid = 1313,
+                3 => next.interface_index = 13,
                 _ => next.interface_alias = "Wi-Fi".into(),
             }
             let mut policy = PhysicalRecoveryPolicy::default();
@@ -328,6 +432,23 @@ mod tests {
             assert!(!policy.observe(8000, 1, &active, Some(next.clone())));
             assert!(policy.observe(12000, 1, &active, Some(next)));
         }
+    }
+    #[test]
+    fn dns_observations_do_not_restart_or_reset_a_physical_recovery_candidate() {
+        let mut active = binding();
+        active.dns_servers.push("192.0.2.54".into());
+        let mut observed = active.clone();
+        let mut policy = PhysicalRecoveryPolicy::default();
+        observed.dns_servers.reverse();
+        assert!(!policy.observe(0, 1, &active, Some(observed.clone())));
+        observed.dns_servers.push("2001:db8::53".into());
+        assert!(!policy.observe(4_000, 1, &active, Some(observed.clone())));
+        assert!(confirm_tun_physical_binding(Some(&active), Ok(observed.clone())).is_ok());
+        assert!(!policy.observe(8_000, 1, &active, Some(observed.clone())));
+        observed.source_ip = "192.0.2.14".into();
+        assert!(!policy.observe(12_000, 1, &active, Some(observed.clone())));
+        observed.dns_servers.clear();
+        assert!(policy.observe(16_000, 1, &active, Some(observed)));
     }
     #[test]
     fn rebind_preserves_provider_graph_policy_and_only_replaces_confirmed_owned_fields() {

@@ -43,11 +43,15 @@ pub(crate) fn build_runtime_status(
                 runtime.config_hash.clone(),
                 runtime.self_restart_count,
                 traffic_runtime_id(runtime),
+                runtime.tun_interface_plan,
             ))
         })
     });
 
-    let connected = runtime_snapshot.is_some();
+    // Keep the process identity available for Disconnect even if a /1 was lost.
+    let connected = runtime_snapshot.as_ref().is_some_and(|snapshot| {
+        snapshot.6 != "tun" || tun_routes_confirmed(&route_ownership, &owned_routes, snapshot.12)
+    });
     let starting_snapshot = state.starting_runtime.lock().ok().and_then(|value| {
         value
             .as_ref()
@@ -91,12 +95,14 @@ pub(crate) fn build_runtime_status(
 
     let message = if connected && current_network_mode.as_deref() == Some("tun") {
         format!(
-            "Xray TUN режим активен{}. VKarmani направляет выбранные процессы через VPN, остальной трафик выходит напрямую.",
+            "Xray TUN runtime активен{}. Владение маршрутами: {route_ownership}. Передача TCP/UDP приложений не проверена.",
             current_tun_name
                 .as_deref()
                 .map(|name| format!(" через интерфейс {name}"))
                 .unwrap_or_default()
         )
+    } else if current_network_mode.as_deref() == Some("tun") {
+        format!("Xray запущен, но полный набор маршрутов TUN не подтверждён ({route_ownership}).")
     } else if connected {
         "Xray sidecar запущен. Можно переводить системный HTTP/HTTPS трафик в локальный proxy-режим.".to_string()
     } else if core_path.is_some() {

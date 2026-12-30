@@ -46,6 +46,8 @@ pub(crate) struct OwnedXrayProcess {
     integrity: Option<std::sync::Arc<LaunchIntegrity>>,
     #[cfg(target_os = "windows")]
     _job: Option<JobHandle>,
+    #[cfg(all(windows, feature = "tun-dns-trial"))]
+    pub(crate) dns_guard: Option<tun_dns_trial::Guard>,
 }
 #[cfg(target_os = "windows")]
 struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
@@ -102,6 +104,8 @@ impl OwnedXrayProcess {
             Ok(Self {
                 child,
                 _job: Some(job),
+                #[cfg(all(windows, feature = "tun-dns-trial"))]
+                dns_guard: None,
                 integrity: None,
             })
         }

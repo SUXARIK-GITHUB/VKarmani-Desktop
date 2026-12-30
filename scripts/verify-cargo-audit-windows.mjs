@@ -11,7 +11,20 @@ export const inactiveAdvisories = Object.freeze({
   'RUSTSEC-2026-0194': { package: 'quick-xml', version: '0.38.4', reason: 'tauri -> plist is cfg(target_os="macos"); duplicate-attribute parsing is absent on Windows' },
   'RUSTSEC-2026-0195': { package: 'quick-xml', version: '0.38.4', reason: 'tauri -> plist is cfg(target_os="macos"); namespace parsing is absent on Windows' },
   'RUSTSEC-2026-0185': { package: 'quinn-proto', version: '0.11.14', reason: 'reqwest http3/h3-quinn/quinn optional feature is disabled; QUIC stream path is absent' },
+  'RUSTSEC-2026-0724': { package: 'zbus', version: '5.19.0', reason: 'tauri-plugin-single-instance 2.4.5 uses zbus only on Linux', verify: linuxOnlyZbus },
 });
+
+function linuxOnlyZbus(packages, active, finding) {
+  const name = 'tauri-plugin-single-instance';
+  if (!active.has(name + '@2.4.5') || packages.some(pkg => pkg.name === 'zbus')) return false;
+  const edges = packages.flatMap(pkg => (pkg.dependencies ?? [])
+    .filter(dep => dep.name === 'zbus').map(dep => ({ pkg, dep })));
+  if (edges.length !== 1) return false;
+  const [{ pkg, dep }] = edges;
+  return pkg.name === name && pkg.version === '2.4.5' && pkg.source === 'registry+https://github.com/rust-lang/crates.io-index'
+    && finding.source === pkg.source && dep.source === pkg.source && dep.req === '^5.9' && dep.target === 'cfg(target_os = "linux")';
+}
+
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 function requireValid(condition, message) { if (!condition) throw new Error(message); }
 
@@ -43,7 +56,8 @@ export function assessWindowsAudit(audit, metadata, tree) {
     const pkg = finding.package;
     const reachable = active.has(`${pkg.name}@${pkg.version}`);
     const reviewed = inactiveAdvisories[id];
-    if (!reachable && reviewed?.package === pkg.name && reviewed.version === pkg.version) {
+    if (!reachable && reviewed?.package === pkg.name && reviewed.version === pkg.version
+      && (!reviewed.verify || reviewed.verify(metadata.packages, active, pkg))) {
       handled.push({ id, package: pkg.name, version: pkg.version, target, reason: reviewed.reason,
         targetEvidence: 'Absent from locked Windows cargo tree including normal/build/dev and tauri/custom-protocol',
         reviewCondition: 'Re-review any manifest, feature, target, CI build arguments or advisory/package version change; reachable entry always blocks' });

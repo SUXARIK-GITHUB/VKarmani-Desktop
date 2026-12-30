@@ -70,33 +70,7 @@ pub(crate) async fn list_windows_services() -> Result<Vec<WindowsServiceInfo>, S
 }
 
 fn validate_app_identity(value: &str) -> Result<String, String> {
-    if value.len() > 1024 || value.chars().any(char::is_control) {
-        return Err(
-            "RULE_INVALID: executable identity is empty, oversized or contains controls".into(),
-        );
-    }
-    let trimmed = value.trim();
-    let executable = if let Some(rest) = trimmed.strip_prefix('"') {
-        let end = rest
-            .find('"')
-            .ok_or("RULE_INVALID: unclosed executable quote")?;
-        let suffix = &rest[end + 1..];
-        if !suffix.is_empty() && !suffix.starts_with(char::is_whitespace) {
-            return Err("RULE_INVALID: malformed quoted executable".into());
-        }
-        rest[..end].to_string()
-    } else {
-        let lower = trimmed.to_ascii_lowercase();
-        let end = lower
-            .match_indices(".exe")
-            .find(|(i, _)| {
-                trimmed[i + 4..].is_empty() || trimmed[i + 4..].starts_with(char::is_whitespace)
-            })
-            .map(|(i, _)| i + 4)
-            .unwrap_or(trimmed.len());
-        trimmed[..end].to_string()
-    }
-    .replace('\\', "/");
+    let executable = extract_executable_value(value)?.replace('\\', "/");
     if executable.is_empty()
         || !executable.to_lowercase().ends_with(".exe")
         || executable.contains(['*', '?', '<', '>', '|', '"', '%'])
@@ -458,6 +432,81 @@ mod tests {
             reason: None,
         }
     }
+    #[test]
+    fn updater_identity_keeps_arguments_out_of_the_windows_process_plan() {
+        let updater = "D:/Программы, Team/Update.exe";
+        for command in [
+            r#""D:\Программы, Team\Update.exe" --processStart "App.exe Team\Discord.exe""#,
+            r#"D:\Программы, Team\Update.exe --processStart "D:\App.exe Team\Discord.exe""#,
+            r#"D:\Программы, Team\Update.exe /processStart Discord.exe"#,
+            r#"D:\Программы, Team\Update.exe --processStart Discord.exe"#,
+            r#"D:\Программы, Team\Update.exe --profile "My App""#,
+            r#"D:\Программы, Team\Update.exe --flag=D:/foo/x.exe"#,
+            r#"D:\Программы, Team\Update.exe /switch"#,
+            r#"D:\Программы, Team\Update.exe "D:\My App\Discord.exe""#,
+            r#"D:\Программы, Team\Update.exe "My App\Discord.exe""#,
+        ] {
+            assert_eq!(validate_app_identity(command).unwrap(), updater);
+            assert_eq!(normalize_process_match(command).as_deref(), Some(updater));
+            let plan = build_policy_plan(
+                &[
+                    entry(command, "VPN"),
+                    entry("D:/Other/Update.exe", "DIRECT"),
+                ],
+                &[],
+            )
+            .unwrap();
+            assert!(plan.process_matches.contains(&updater.to_string()));
+            assert!(plan
+                .process_matches
+                .iter()
+                .all(|candidate| candidate.replace('\\', "/").eq_ignore_ascii_case(updater)));
+        }
+        let name = entry("Update.exe", "VPN");
+        assert!(build_policy_plan(&[name, entry(updater, "DIRECT")], &[]).is_err());
+    }
+
+    #[test]
+    fn repeated_identity_parsing_never_selects_an_executable_looking_directory() {
+        for image in [
+            "D:/Tools.exe Team/Discord.exe",
+            "D:/Tools.exe - Service/Discord.exe",
+        ] {
+            for command in [image.to_owned(), format!(r#""{image}" --profile "My App""#)] {
+                let identity = validate_app_identity(&command).unwrap();
+                assert_eq!(identity, image);
+                assert_eq!(validate_app_identity(&identity).unwrap(), image);
+                assert_eq!(normalize_process_match(&command).as_deref(), Some(image));
+                let plan = build_policy_plan(&[entry(&identity, "VPN")], &[]).unwrap();
+                assert!(plan.process_matches.contains(&identity));
+                assert!(plan
+                    .process_matches
+                    .iter()
+                    .all(|candidate| candidate.replace('\\', "/").eq_ignore_ascii_case(image)));
+            }
+        }
+        assert!(validate_app_identity("D:/Tools.exe Team/updater.node").is_err());
+    }
+
+    #[test]
+    fn ambiguous_executable_boundaries_and_oversized_input_never_reach_core() {
+        let limit = format!("D:/{}x/Discord.exe", "a.exe ".repeat(168));
+        assert_eq!(limit.len(), 1024);
+        assert_eq!(validate_app_identity(&limit).unwrap(), limit);
+        assert_eq!(normalize_process_match(&limit).as_ref(), Some(&limit));
+        for invalid in [
+            "D:/Tools.exe /sub/Discord.exe",
+            r"D:\Tools.exe \sub\Discord.exe",
+            r#""D:/Tools.exe /sub/Discord.exe" --flag"#,
+            r#""D:/Tools.exe --profile Other/Discord.exe""#,
+            &limit.replacen("D:/", "D:/x", 1),
+        ] {
+            assert!(validate_app_identity(invalid).is_err());
+            assert!(normalize_process_match(invalid).is_none());
+            assert!(process_match_candidates(invalid).is_empty());
+        }
+    }
+
     #[test]
     fn full_paths_do_not_expand_to_same_name_executables() {
         let plan = build_policy_plan(

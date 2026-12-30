@@ -65,4 +65,17 @@ describe('Settings without a viewport-sized blank tail', () => {
     expect(activeSettingsSection(sections,1199,150,1200)).toBe('last');
     expect(activeSettingsSection(sections,600,150,1200)).toBe('first');
   });
+  it('keeps an explicit choice when two sections share the bottom target', () => {
+    const sections = [{id:'startup',top:900},{id:'notifications',top:1400},{id:'diagnostics',top:1600}];
+    expect(activeSettingsSection(sections,1200,150,1200,'notifications')).toBe('notifications');
+    expect(activeSettingsSection(sections,1199,150,1200,'notifications')).toBe('notifications');
+    expect(activeSettingsSection(sections,1200,150,1200,'diagnostics')).toBe('diagnostics');
+    expect(activeSettingsSection(sections,1200,150,1200)).toBe('diagnostics');
+  });
+  it('ignores a stale choice after moving away or resizing to separate targets', () => {
+    const sections = [{id:'startup',top:900},{id:'notifications',top:1400},{id:'diagnostics',top:1600}];
+    expect(activeSettingsSection(sections,1100,150,1200,'notifications')).toBe('startup');
+    expect(activeSettingsSection(sections,1300,150,1300,'notifications')).toBe('diagnostics');
+    expect(activeSettingsSection(sections,1200,150,1200,'startup')).toBe('diagnostics');
+  });
 });

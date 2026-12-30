@@ -95,6 +95,8 @@ pub(crate) use proxy_transaction::*;
 mod owned_routes;
 pub(crate) use owned_routes::*;
 mod owned_process;
+#[cfg(all(windows, feature = "tun-dns-trial"))]
+mod tun_dns_trial;
 pub(crate) use owned_process::*;
 mod app_policy;
 pub(crate) use app_policy::*;

@@ -41,12 +41,25 @@ function Harness(){
  const {toasts,pushToast}=useToastManager(false); // Explicit clipboard feedback still appears with global notifications OFF.
  const commit=useCallback<React.Dispatch<React.SetStateAction<VpnServer[]>>>(value=>{commits.current++;setServers(value);},[]);
  const ping=usePingManager({servers,setServers:commit,connectionState:state,selectedServerId:selected,connectedServerId:state==='connected'?selected:'',runtimeStatus:testRuntime,language:settings.language,setConnectivityProbe:ignore,pushToast,refreshDiagnosticsAndRuntime:refresh});
+ const observedPing = useRef(ping);
+ observedPing.current = ping;
  const refreshCatalog=(reason='manual-profile-sync')=>{setServers(current=>mergeServerMeasurements(makeServers(),current));ping.scheduleAutoPing(reason,0);};
  const nextRender=()=>new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
  async function hookRegression(){
   const results:string[]=[];let before=commits.current;
   const one=ping.refreshPing({silent:true});await ping.refreshPing({silent:true});await one;await nextRender();results.push(`double-click=${commits.current===before+1?'PASS':'FAIL'}`);
-  for(const scenario of ['refresh','connect','switch','disconnect'] as const){before=commits.current;const pending=ping.refreshPing({silent:true});await nextRender();flushSync(()=>{if(scenario==='refresh')setServers(makeServers());else if(scenario==='switch')setSelected('S1');else setState(scenario==='connect'?'connecting':'disconnecting');});await pending;await nextRender();results.push(`${scenario}-during-ping=${commits.current===before?'PASS':'FAIL'}`);flushSync(()=>setState('idle'));await nextRender();}
+  for(const scenario of ['refresh','connect','switch','disconnect'] as const){before=commits.current;const pending=ping.refreshPing({silent:true});await nextRender();flushSync(()=>{if(scenario==='refresh')setServers(makeServers());else if(scenario==='switch')setSelected('S1');else setState(scenario==='connect'?'connecting':'disconnecting');});await nextRender();flushSync(()=>setState('idle'));await pending;await nextRender();results.push(`${scenario}-during-ping=${commits.current===before+(scenario==='refresh'?0:1)?'PASS':'FAIL'}`);flushSync(()=>setState('idle'));await nextRender();}
+  before = commits.current;
+  const cancelled = ping.refreshPing({silent:true});
+  await nextRender();
+  flushSync(() => ping.cancelPing());
+  const current = observedPing.current;
+  results.push(`cancel-clears-progress=${!current.isCheckingPing && !current.checkingPingServerIds.length && !current.pingProgress.active ? 'PASS' : 'FAIL'}`);
+  await ping.refreshPing({silent:true});
+  await cancelled;
+  const deadline = performance.now() + 2000;
+  while (commits.current === before && performance.now() < deadline) await nextRender();
+  results.push(`retry-after-cancel=${commits.current === before + 1 ? 'PASS' : 'FAIL'}`);
   before=commits.current;await ping.refreshPing({silent:true});await nextRender();results.push(`refresh-then-ping=${commits.current===before+1?'PASS':'FAIL'}`);setTestResults(results);
  }
  const language=settings.language;const sorted=rankServersForDisplay(servers,'auto',favorites,settings.sortServersByPing).filter(s=>s.country.toLowerCase().includes(search.toLowerCase()));

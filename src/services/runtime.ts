@@ -5,6 +5,7 @@ import { redactSensitiveText } from '../utils/redaction';
 import type {
   ConnectivityProbe,
   ProxyStatus,
+  ConnectAttempt,
   RuntimeStatus,
   TrafficSnapshot,
   RunningAppInfo,
@@ -80,7 +81,6 @@ const NATIVE_COMMAND_TIMEOUTS_MS: Record<string, number> = {
   revoke_hwid_device: 20000,
   connectivity_probe: 12000,
   repair_runtime_environment: 30000,
-  server_ping: 9000,
   traffic_snapshot: 7000,
   runtime_status: 9000,
   proxy_status: 9000,
@@ -259,7 +259,8 @@ export async function requestNativeConnect(
   ipStack: IpStack = 'ipv4',
   reconnect = false,
   routingExclusions?: RoutingExclusionSettings,
-  tunRoutingMode: 'all' | 'selected' | 'exclude' = 'selected'
+  tunRoutingMode: 'all' | 'selected' | 'exclude' = 'selected',
+  connectAttempt?: ConnectAttempt
 ) {
   if (!isTauriRuntime) {
     return getNativeRuntimeStatus();
@@ -271,6 +272,7 @@ export async function requestNativeConnect(
   }
 
   return invokeTauri<RuntimeStatus>('request_connect', {
+    ...(connectAttempt && { connectAttempt }),
     serverId: server.id,
     serverLabel: `${server.country}, ${server.city}`,
     serverFingerprint: buildServerRuntimeFingerprint(server),
@@ -361,7 +363,9 @@ export async function getNativeProxyStatus(): Promise<ProxyStatus> {
   return invokeTauri<ProxyStatus>('proxy_status');
 }
 
-export async function setNativeSystemProxy(enabled: boolean, expectedConfigPath?: string): Promise<ProxyStatus> {
+export async function setNativeSystemProxy(
+  enabled: boolean, expectedConfigPath?: string, expectedRuntimeId?: string, refresh = false
+): Promise<ProxyStatus> {
   if (!isTauriRuntime) {
     return {
       enabled,
@@ -373,7 +377,7 @@ export async function setNativeSystemProxy(enabled: boolean, expectedConfigPath?
     };
   }
 
-  return invokeTauri<ProxyStatus>('set_system_proxy', { enabled, expectedConfigPath });
+  return invokeTauri<ProxyStatus>('set_system_proxy', { enabled, expectedConfigPath, expectedRuntimeId, refresh });
 }
 
 export async function rollbackFailedNativeConnect(expectedConfigPath: string): Promise<RuntimeStatus> {
@@ -382,7 +386,7 @@ export async function rollbackFailedNativeConnect(expectedConfigPath: string): P
 
 
 
-export async function pingNativeServer(server: VpnServer): Promise<ConnectivityProbe> {
+export async function pingNativeServer(server: VpnServer, signal?: AbortSignal): Promise<ConnectivityProbe> {
   const endpoint = getServerPingEndpoint(server);
 
   if (!endpoint) {
@@ -396,7 +400,10 @@ export async function pingNativeServer(server: VpnServer): Promise<ConnectivityP
       message:'Endpoint measurement requires the native runtime; preview contains no synthetic latency.' };
   }
 
-  return invokeTauri<ConnectivityProbe>('server_ping', { host, port });
+  // The ping batch owns the deadline and distinguishes it from native completion.
+  const { invoke } = await import('@tauri-apps/api/core');
+  if (signal?.aborted) throw new Error('PING_CANCELLED');
+  return invoke<ConnectivityProbe>('server_ping', { host, port });
 }
 
 export async function beginNativeTrafficSession(): Promise<number> {

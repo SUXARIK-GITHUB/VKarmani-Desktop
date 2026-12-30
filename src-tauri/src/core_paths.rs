@@ -695,7 +695,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn harden_runtime_output_dir(_path: &Path) {}
 
-pub(crate) fn runtime_output_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn runtime_output_path(app: &AppHandle) -> Result<PathBuf, String> {
     let base = if local_test_build() {
         application_data_root(app)
     } else {
@@ -706,7 +706,11 @@ pub(crate) fn runtime_output_dir(app: &AppHandle) -> Result<PathBuf, String> {
     }
     .map_err(|error| format!("Не удалось определить каталог данных: {error}"))?;
 
-    let path = base.join("runtime");
+    Ok(base.join("runtime"))
+}
+
+pub(crate) fn runtime_output_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let path = runtime_output_path(app)?;
     fs::create_dir_all(&path)
         .map_err(|error| format!("Не удалось создать runtime каталог: {error}"))?;
     harden_runtime_output_dir(&path);
@@ -735,36 +739,60 @@ pub(crate) fn strip_windows_exe_suffix(value: &str) -> String {
     }
 }
 
-pub(crate) fn extract_executable_value(value: &str) -> String {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return String::new();
+// Use the same bounded parser for initial validation and Xray candidates.
+pub(crate) fn extract_executable_value(value: &str) -> Result<&str, &'static str> {
+    if value.len() > 1024 || value.chars().any(char::is_control) {
+        return Err("RULE_INVALID: executable identity is empty, oversized or contains controls");
     }
-
-    // Users can paste either a plain exe name, a full path, or a quoted command
-    // like "C:\\Program Files\\App\\app.exe" --flag. Xray process rules must not
-    // receive command-line arguments, so keep only the executable part.
-    let unwrapped = if let Some(rest) = trimmed.strip_prefix('"') {
-        rest.find('"')
-            .map(|end| rest[..end].to_string())
-            .unwrap_or_else(|| rest.trim_end_matches('"').to_string())
-    } else {
-        let lower = trimmed.to_ascii_lowercase();
-        if let Some((index, _)) = lower.match_indices(".exe").find(|(i, _)| {
-            trimmed[i + 4..].is_empty() || trimmed[i + 4..].starts_with(char::is_whitespace)
-        }) {
-            trimmed[..index + 4].to_string()
-        } else {
-            trimmed.to_string()
+    let value = value.trim();
+    let quoted = value.starts_with('"');
+    let image = if let Some(rest) = value.strip_prefix('"') {
+        let (image, suffix) = rest
+            .split_once('"')
+            .ok_or("RULE_INVALID: unclosed executable quote")?;
+        if image.trim() != image || (!suffix.is_empty() && !suffix.starts_with(char::is_whitespace))
+        {
+            return Err("RULE_INVALID: malformed quoted executable");
         }
+        image
+    } else {
+        value
     };
 
-    unwrapped.trim().trim_matches('"').to_string()
+    let lower = image.to_ascii_lowercase();
+    for (index, _) in lower.match_indices(".exe") {
+        let tail = &lower[index + 4..];
+        if !tail.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let tail = tail.trim_start();
+        let token = tail
+            .split(|ch: char| ch.is_whitespace() || ch == '=')
+            .next()
+            .unwrap_or_default();
+        // "/switch" is an argument. "/sub/app.exe" is an ambiguous path boundary.
+        if token.starts_with(['/', '\\']) && token[1..].contains(['/', '\\']) {
+            return Err("RULE_INVALID: ambiguous executable identity");
+        }
+        // "Tools.exe Team" and "Tools.exe - Service" can be directory names.
+        if lower.as_bytes().get(1) == Some(&b':')
+            && !(token.starts_with('-') && token.len() > 1)
+            && tail
+                .split_once(['/', '\\'])
+                .is_some_and(|(segment, _)| !segment.is_empty() && !segment.contains(['"', ':']))
+        {
+            continue;
+        }
+        if quoted {
+            return Err("RULE_INVALID: ambiguous executable identity");
+        }
+        return Ok(&image[..index + 4]);
+    }
+    Ok(image)
 }
 
 pub(crate) fn normalize_process_match(value: &str) -> Option<String> {
-    let executable = extract_executable_value(value);
-    let trimmed = executable.trim();
+    let trimmed = extract_executable_value(value).ok()?;
     if trimmed.is_empty() {
         return None;
     }

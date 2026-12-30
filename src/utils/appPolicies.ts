@@ -3,20 +3,31 @@ import { tr, type UiLanguage } from '../i18n';
 
 export const MAX_APP_RULES = 256;
 export function normalizeRuleValue(kind: SplitTunnelEntryKind, value: string, legacy = false): string {
-  if (typeof value !== 'string' || new TextEncoder().encode(value).length > 1024 || /[\u0000-\u001f\u007f]/u.test(value)) throw new Error('RULE_INVALID');
+  if (typeof value !== 'string' || value.length > 1024 || new TextEncoder().encode(value).length > 1024 || /[\u0000-\u001f\u007f]/u.test(value)) throw new Error('RULE_INVALID');
   let result = value.trim();
   if (!result) throw new Error('RULE_INVALID');
   if (kind === 'service') {
     if (!/^[\p{L}\p{N}_. -]{1,256}$/u.test(result) || /\.(exe|bat|jar)$/i.test(result)) throw new Error('RULE_INVALID');
     return result;
   }
-  if (result.startsWith('"')) {
+  const quoted = result.startsWith('"');
+  if (quoted) {
     const end = result.indexOf('"', 1);
     if (end < 0 || (result.slice(end + 1) && !/^\s/.test(result.slice(end + 1)))) throw new Error('RULE_INVALID');
     result = result.slice(1, end);
-  } else {
-    const match = /\.exe(?=\s|$)/i.exec(result);
-    if (match) result = result.slice(0, match.index + 4);
+    if (result !== result.trim()) throw new Error('RULE_INVALID');
+  }
+  // A directory such as "Tools.exe Team" still belongs to the image on reload.
+  for (const match of result.matchAll(/\.exe(?=\s|$)/gi)) {
+    const end = match.index + 4;
+    const tail = result.slice(end).trimStart();
+    const token = tail.split(/[\s=]/, 1)[0];
+    if (/^[\\/]/.test(token) && /[\\/]/.test(token.slice(1))) throw new Error('RULE_INVALID');
+    const option = token.startsWith('-') && token.length > 1;
+    if (!option && /^[a-z]:[\\/]/i.test(result) && /^[^\\/":]+[\\/]/.test(tail)) continue;
+    if (quoted && tail) throw new Error('RULE_INVALID');
+    result = result.slice(0, end);
+    break;
   }
   result = result.replace(/\\/g, '/');
   if (legacy && !result.includes('/') && /^[\p{L}\p{N}_-]+$/u.test(result)) result += '.exe';
